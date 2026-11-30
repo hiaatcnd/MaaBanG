@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -90,7 +91,74 @@ def initialize_playback_backend(controllers, resource, bundle, connection_record
         raise RuntimeError('演出弹窗识别资源加载失败')
 
 
-def check_playback_overlay(context, frame, report, observer_failed, online):
+def has_bright_dialog(frame):
+    """Fast check for BanG Dream's bright central modal dialog box."""
+    import numpy as np
+    return bool(np.mean(np.all(frame[260:385,350:930]>220,axis=2))>.65)
+
+
+def has_live_pause_button(frame):
+    """Detect the top-right live HUD pause icon (intact through holds/skills/fever)."""
+    import numpy as np
+    roi = frame[22:80,1210:1268]
+    blue, green, red = (roi[:,:,i].astype(np.int16) for i in range(3))
+    pink = (red > 145) & (red - green > 60) & (red - blue > 30)
+    neutral = (np.abs(red - green) < 25) & (np.abs(green - blue) < 25) & (red > 135)
+    inner = pink[13:46,16:42]
+    return bool(inner[:,:11].mean() > .40 and inner[:,15:].mean() > .40
+                and inner[:,11:15].mean() < .08 and neutral.mean() > .40)
+
+
+def needs_overlay_check(frame, online, *, observer_ready, recovering, stage=None):
+    """Gate heavy OCR on modal brightness, initial online handoff, or lost stage."""
+    bright = has_bright_dialog(frame)
+    if bright:
+        return True, True
+    if recovering:
+        return False, False
+    if online and not observer_ready:
+        return True, False
+    if online:
+        if has_live_pause_button(frame):
+            return False, False
+        if stage is None:
+            from chart_sync import stage_state
+            stage = stage_state(frame)
+        if stage is None:
+            return True, False
+    return False, False
+
+
+def _online_exit_node(context, recognize):
+    """Check non-stage exit pages, merging identical-ROI OCR header checks."""
+    for node in ('CU_HomeBand','LV_Menu'):
+        if recognize(node):
+            return node
+    ocr_nodes=('OL_RoomPage','OL_TeamHome')
+    data=[context.get_node_data(name) for name in ocr_nodes]
+    if all(node and node.get('enabled',True) and not node.get('inverse',False)
+           and node.get('recognition',{}).get('type')=='OCR' for node in data):
+        params=[node['recognition']['param'] for node in data]
+        shared=[{k:v for k,v in p.items() if k!='expected'} for p in params]
+        patterns=[p.get('expected') if isinstance(p.get('expected'),list)
+                  else ([p['expected']] if p.get('expected') else [])
+                  for p in params]
+        if shared[0]==shared[1] and params[0].get('index',0)==0 and all(patterns):
+            result=recognize(ocr_nodes[0],expected=patterns[0]+patterns[1])
+            if result:
+                hits=getattr(result,'filtered_results',None) or []
+                for name,group in zip(ocr_nodes,patterns):
+                    if any(re.search(pattern,str(hit.text)) for hit in hits for pattern in group):
+                        return name
+                return ocr_nodes[0]
+            return None
+    for node in ocr_nodes:
+        if recognize(node):
+            return node
+    return None
+
+
+def check_playback_overlay(context, frame, report, observer_failed, online, *, check_pause=True):
     """Check one captured frame and stop input on fatal, exit or pause dialogs."""
     def recognize(name, **override):
         result=context.run_recognition(name,frame,{name:override} if override else {})
@@ -109,18 +177,18 @@ def check_playback_overlay(context, frame, report, observer_failed, online):
                 report['observer_error']='联网房间退出：'+text
             observer_failed.set()
             return False
-        for node in ('CU_HomeBand','LV_Menu','OL_RoomPage','OL_TeamHome'):
-            if recognize(node):
-                report['observer_error']='联网房间退出：'+node
-                report['interrupted']=True
-                observer_failed.set()
-                return False
+        exit_node=_online_exit_node(context,recognize)
+        if exit_node:
+            report['observer_error']='联网房间退出：'+exit_node
+            report['interrupted']=True
+            observer_failed.set()
+            return False
         # Only the first-note loop consumes this flag; playback never uses it.
         if report['status']=='preparing':
             waiting_members=bool(recognize('OL_WaitingMembers'))
-    if recognize('ChartWorkerOverlay',recognition='OCR',roi=[190,180,910,230],
-                 expected=(['^暂停$','中断演出返回主页'] if online else
-                           ['演出失败','^暂停$','中断演出返回主页'])):
+    if check_pause and recognize('ChartWorkerOverlay',recognition='OCR',roi=[190,180,910,230],
+                                 expected=(['^暂停$','中断演出返回主页'] if online else
+                                           ['演出失败','^暂停$','中断演出返回主页'])):
         report['observer_error']='检测到暂停或演出失败，停止触控'
         observer_failed.set()
     return waiting_members
@@ -128,7 +196,7 @@ def check_playback_overlay(context, frame, report, observer_failed, online):
 
 def play(config_path):
     startup_started=time.perf_counter()
-    from maa.controller import AdbController
+    from maa.controller import AdbController, CustomController
     from maa.custom_action import CustomAction
     from maa.resource import Resource
     from maa.tasker import Tasker
@@ -213,14 +281,29 @@ def play(config_path):
         finally:
             report['startup_timings_ms']['controllers_and_resource']=(time.perf_counter()-backend_started)*1000
         popup_frame=None
+        popup_bright=None
         waiting_members=False
+        class OverlayFrameController(CustomController):
+            # Serve the already-captured observer frame to PipelineTask::run so
+            # overlay checks never trigger a redundant emulator screencap.
+            def connect(self):
+                return True
+            def request_uuid(self):
+                return 'chart-worker-overlay'
+            def screencap(self):
+                return popup_frame if popup_frame is not None else np.zeros((720,1280,3),dtype=np.uint8)
         class CheckOverlay(CustomAction):
             def run(self,context,argv):
                 nonlocal waiting_members
-                waiting_members=check_playback_overlay(context,popup_frame,report,observer_failed,online)
+                waiting_members=check_playback_overlay(
+                    context,popup_frame,report,observer_failed,online,
+                    check_pause=popup_bright is not False)
                 return True
         resource.register_custom_action('ChartWorkerOverlayCheck',CheckOverlay())
-        popup_tasker=Tasker();popup_tasker.bind(resource,observer)
+        popup_controller=OverlayFrameController()
+        if not popup_controller.post_connection().wait().succeeded:
+            raise RuntimeError('演出弹窗检查控制器初始化失败')
+        popup_tasker=Tasker();popup_tasker.bind(resource,popup_controller)
         lock = FirstNoteLock(travel_scale=.245)
         tracker = ChartPhaseTracker(chart)
         clock = SlewedClock()
@@ -229,8 +312,31 @@ def play(config_path):
         phase_recovery = None
         phase_reset_at = 0.
 
+        def record_observer_frame(frame, before, after):
+            stamp = (before+after)/2
+            positions = ([(lane,locate_note_y(frame,lane)) for lane in range(7)]
+                         if after-before < .040 else None)
+            with phase_guard:
+                # A capture already in flight when the origin changes
+                # cannot contribute to the new phase history.
+                if before >= phase_reset_at:
+                    phase_trace.append({'time':stamp-origin,
+                        'capture_ms':(after-before)*1000, 'positions':positions,
+                        'recovering':phase_recovery is not None})
+                    del phase_trace[:-64]
+                    if positions is not None:
+                        if phase_recovery is not None:
+                            phase_recovery.observe_positions(stamp-origin,positions,
+                                received_at=time.perf_counter()-origin)
+                        else:
+                            estimate = tracker.observe_positions(stamp-origin,positions,clock.value)
+                            if estimate and clock.update(estimate['correction']):
+                                report['phase_updates'].append({**estimate,
+                                    'observed_at':stamp-origin,
+                                    'clock_ms':clock.value*1000})
+
         def observe():
-            nonlocal popup_frame
+            nonlocal popup_frame, popup_bright
             last_popup_check=0.
             observer_ready=False
             try:
@@ -242,8 +348,18 @@ def play(config_path):
                     frame=capture_observer_frame(observer,online)
                     if frame is not None:
                         after = time.perf_counter()
-                        if after-last_popup_check>.5 and (online or np.mean(np.all(frame[260:385,350:930]>220,axis=2))>.65):
+                        with phase_guard:
+                            recovering = phase_recovery is not None
+                        if after-last_popup_check>.5 or (online and not observer_ready):
+                            should_check, bright = needs_overlay_check(
+                                frame, online, observer_ready=observer_ready, recovering=recovering)
+                        else:
+                            should_check, bright = False, False
+                        if not bright:
+                            record_observer_frame(frame, before, after)
+                        if should_check:
                             popup_frame=frame
+                            popup_bright=bright
                             last_popup_check=after
                             check_overlay(popup_tasker)
                             if observer_failed.is_set():
@@ -254,27 +370,8 @@ def play(config_path):
                                 # Hand over only after the observer has checked a real frame.
                                 (output/'observer_ready').write_text('ready')
                                 observer_ready=True
-                        stamp = (before+after)/2
-                        positions = ([(lane,locate_note_y(frame,lane)) for lane in range(7)]
-                                     if after-before < .040 else None)
-                        with phase_guard:
-                            # A capture already in flight when the origin changes
-                            # cannot contribute to the new phase history.
-                            if before >= phase_reset_at:
-                                phase_trace.append({'time':stamp-origin,
-                                    'capture_ms':(after-before)*1000, 'positions':positions,
-                                    'recovering':phase_recovery is not None})
-                                del phase_trace[:-64]
-                                if positions is not None:
-                                    if phase_recovery is not None:
-                                        phase_recovery.observe_positions(stamp-origin,positions,
-                                            received_at=time.perf_counter()-origin)
-                                    else:
-                                        estimate = tracker.observe_positions(stamp-origin,positions,clock.value)
-                                        if estimate and clock.update(estimate['correction']):
-                                            report['phase_updates'].append({**estimate,
-                                                'observed_at':stamp-origin,
-                                                'clock_ms':clock.value*1000})
+                        if bright:
+                            record_observer_frame(frame, before, after)
                     observer_stop.wait(.04 if phase_recovery is not None else .12)
             except Exception as exc:
                 report['observer_error'] = str(exc)

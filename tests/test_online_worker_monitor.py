@@ -10,10 +10,12 @@ from unittest.mock import Mock, patch
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'agent'))
-from chart_worker import check_playback_overlay
+from chart_worker import (check_playback_overlay, has_bright_dialog,
+                          has_live_pause_button, needs_overlay_check)
 from costume_unlock import FlowError
 from online_live import OnlineFatal, OnlineLiveFlow
 from online_policy import RoomClock, RoomInterrupted
+import numpy as np
 
 
 def recognized(*texts):
@@ -99,6 +101,73 @@ class OnlineWorkerMonitorTests(unittest.TestCase):
                 if not online:
                     context.get_node_data.assert_not_called()
                     self.assertEqual(context.run_recognition.call_count,1)
+
+    def test_room_and_team_home_exit_ocr_merge_into_one_call(self):
+        pipeline=json.loads((ROOT/'assets/resource/pipeline/online_live.json').read_text(encoding='utf8'))
+        nodes={name:{'enabled':True,'inverse':False,'recognition':{
+            'type':'OCR','param':{'index':0,**{key:value for key,value in pipeline[name].items()
+                                            if key!='recognition'}}}}
+               for name in ('OL_Fatal','OL_Disconnected','OL_RoomPage','OL_TeamHome')}
+        for expected_node,text in (('OL_RoomPage','选择房间'),('OL_TeamHome','团队演出首页')):
+            with self.subTest(expected_node=expected_node):
+                hits={'OL_RoomPage':recognized(text)}
+                context=SimpleNamespace(
+                    get_node_data=Mock(side_effect=nodes.get),
+                    run_recognition=Mock(side_effect=lambda name,frame,override:hits.get(name)))
+                report={'status':'playing'}
+                failed=Event()
+                self.assertFalse(check_playback_overlay(context,object(),report,failed,True))
+                self.assertTrue(failed.is_set())
+                self.assertTrue(report['interrupted'])
+                self.assertEqual(report['observer_error'],'联网房间退出：'+expected_node)
+                names=[call.args[0] for call in context.run_recognition.call_args_list]
+                self.assertEqual(names.count('OL_RoomPage'),1)
+                self.assertNotIn('OL_TeamHome',names)
+
+    def test_check_pause_false_omits_pause_ocr_but_keeps_online_checks(self):
+        context=self.context()
+        report={'status':'playing'}
+        failed=Event()
+        self.assertFalse(check_playback_overlay(context,object(),report,failed,True,check_pause=False))
+        self.assertFalse(failed.is_set())
+        names=[call.args[0] for call in context.run_recognition.call_args_list]
+        self.assertNotIn('ChartWorkerOverlay',names)
+        self.assertIn('OL_Fatal',names)
+
+    def test_needs_overlay_check_gates_intact_stage_and_recovery(self):
+        stage_frame=np.zeros((720,1280,3),dtype=np.uint8)
+        stage_frame[587:589,280:1000]=[255,255,0]  # cyan judgment line
+        stage_frame[36:47,980:1170]=[0,255,0]      # intact health bar
+        blank_frame=np.zeros((720,1280,3),dtype=np.uint8)
+        modal_frame=stage_frame.copy()
+        modal_frame[260:385,350:930]=255
+
+        self.assertFalse(has_bright_dialog(stage_frame))
+        self.assertTrue(has_bright_dialog(modal_frame))
+        # Initial online handoff still runs one real frame check.
+        self.assertEqual(needs_overlay_check(stage_frame,True,observer_ready=False,recovering=False),(True,False))
+        # Intact online gameplay skips heavy OCR once handed off.
+        self.assertEqual(needs_overlay_check(stage_frame,True,observer_ready=True,recovering=False),(False,False))
+        # Lost stage judgment line triggers online exit/disconnect checks.
+        self.assertEqual(needs_overlay_check(blank_frame,True,observer_ready=True,recovering=False),(True,False))
+        # Phase recovery skips routine OCR even when stage line is recolored/absent,
+        # but still stops immediately when a bright modal appears.
+        self.assertEqual(needs_overlay_check(blank_frame,True,observer_ready=True,recovering=True),(False,False))
+        self.assertEqual(needs_overlay_check(modal_frame,True,observer_ready=True,recovering=True),(True,True))
+        self.assertEqual(needs_overlay_check(modal_frame,False,observer_ready=False,recovering=True),(True,True))
+        self.assertEqual(needs_overlay_check(blank_frame,False,observer_ready=False,recovering=False),(False,False))
+
+        # Live HUD pause button keeps OCR skipped even when hold/skill effects
+        # obscure the cyan judgment line, while modals over the stage still run OCR.
+        hud_frame=np.zeros((720,1280,3),dtype=np.uint8)
+        hud_frame[22:80,1210:1268]=[160,160,160]
+        hud_frame[37:66,1229:1236]=[73,41,158]
+        hud_frame[37:66,1244:1251]=[73,41,158]
+        self.assertTrue(has_live_pause_button(hud_frame))
+        self.assertEqual(needs_overlay_check(hud_frame,True,observer_ready=True,recovering=False),(False,False))
+        hud_modal=hud_frame.copy()
+        hud_modal[260:385,350:930]=255
+        self.assertEqual(needs_overlay_check(hud_modal,True,observer_ready=True,recovering=False),(True,True))
 
 
 class ParentWorkerMonitorTests(unittest.TestCase):

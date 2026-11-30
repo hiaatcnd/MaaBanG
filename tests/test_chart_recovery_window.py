@@ -172,6 +172,57 @@ class RecoveryEvidenceWindowTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     PhaseReacquirer(tracker_at(), 3.95, 0., .3, evidence_since=boundary)
 
+    def test_settled_tail_recovers_after_transient_emulator_drift(self):
+        # Notes spread across 0.9s across four lanes (mirrors a real chart after stutter).
+        chart = [{'type': 'BPM', 'beat': 0, 'bpm': 60}]
+        for beat, lane in ((4.0, 5), (4.15, 2), (4.35, 1), (4.55, 4), (4.75, 2), (4.90, 6), (5.05, 5)):
+            chart.append({'type': 'Single', 'beat': beat, 'lane': lane})
+        tracker = ChartPhaseTracker(chart)
+        probe = PhaseReacquirer(tracker, 3.80, 0., .19, evidence_since=3.60)
+        result = None
+        # First 0.55s: emulator decelerates from +165ms to +270ms.
+        for i in range(11):
+            stamp = 3.90 + i * .05
+            phase = .165 + i * .0105
+            self.assertIsNone(probe.observe_positions(stamp, positions_at(tracker, stamp, phase)))
+        # Next 0.45s: emulator settles cleanly at +280ms.
+        for i in range(10):
+            stamp = 4.45 + i * .05
+            result = probe.observe_positions(stamp, positions_at(tracker, stamp, .280))
+            if result is not None:
+                break
+        self.assertIsNotNone(result)
+        self.assertAlmostEqual(result['correction'], .280, delta=.005)
+        self.assertGreaterEqual(result['notes'], 4)
+        self.assertGreaterEqual(result['frames'], 4)
+
+    def test_continuous_drift_without_settling_is_still_rejected(self):
+        chart = [{'type': 'BPM', 'beat': 0, 'bpm': 60}]
+        for beat, lane in ((4.0, 5), (4.15, 2), (4.35, 1), (4.55, 4), (4.75, 2), (4.90, 6), (5.05, 5)):
+            chart.append({'type': 'Single', 'beat': beat, 'lane': lane})
+        tracker = ChartPhaseTracker(chart)
+        probe = PhaseReacquirer(tracker, 3.80, 0., .19, evidence_since=3.60)
+        for i in range(22):
+            stamp = 3.90 + i * .05
+            phase = .120 + i * .012  # +240ms/s continuous drift, never settles
+            self.assertIsNone(probe.observe_positions(stamp, positions_at(tracker, stamp, phase)))
+        self.assertIsNone(probe.result)
+
+    def test_game_lag_above_touch_stall_within_500ms_bound_is_recoverable(self):
+        chart = [{'type': 'BPM', 'beat': 0, 'bpm': 60}]
+        for beat, lane in ((4.0, 0), (4.0, 2), (4.15, 4), (4.25, 6)):
+            chart.append({'type': 'Single', 'beat': beat, 'lane': lane})
+        tracker = ChartPhaseTracker(chart)
+        # Touch deadline missed by 153ms, while the emulator actually lagged 440ms.
+        probe = PhaseReacquirer(tracker, 4.10, .020, .153, evidence_since=3.95)
+        result = None
+        for stamp in (4.20, 4.25, 4.30, 4.35, 4.40, 4.45, 4.50, 4.55):
+            result = probe.observe_positions(stamp, positions_at(tracker, stamp, .440))
+            if result is not None:
+                break
+        self.assertIsNotNone(result)
+        self.assertAlmostEqual(result['correction'], .440, delta=.005)
+
 
 if __name__ == '__main__':
     unittest.main()
