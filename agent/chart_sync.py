@@ -288,10 +288,46 @@ class PhaseReacquirer:
         self.started = started
         self.evidence_since = evidence_since
         self.low = correction-.050
-        self.high = correction+min(.500, max(.250, stall+.150))
+        self.high = correction+.500
         self.rows = []
         self.result = None
         self.last_stamp = float('-inf')
+
+    def _fit_rows(self, rows, timestamp):
+        if len(rows) < 6 or len({r[0] for r in rows}) < 4:
+            return None
+        fits = []
+        centers = {error for _, _, candidates in rows for _, error in candidates}
+        for center in centers:
+            samples = []
+            for stamp, lane, candidates in rows:
+                matches = [(i, error) for i, error in candidates if abs(error-center) <= .018]
+                if len(matches) == 1:
+                    i, error = matches[0]
+                    samples.append((stamp, lane, i, error))
+            if (not ChartPhaseTracker._supported(samples, 6, 4) or
+                    not any(s[0] == timestamp for s in samples) or
+                    len(samples) < len(rows)*.75):
+                continue
+            grouped = {}
+            for _, lane, i, error in samples:
+                grouped.setdefault((lane, i), []).append(error)
+            errors = np.array([np.median(v) for v in grouped.values()])
+            estimate = float(np.median(errors))
+            mad = float(np.median(np.abs(errors-estimate)))
+            if mad > .009 or np.max(np.abs(errors-estimate)) > .020:
+                continue
+            fits.append({'correction':estimate, 'mad_ms':mad*1000,
+                         'notes':len(grouped), 'samples':len(samples),
+                         'frames':len({s[0] for s in samples})})
+        if not fits:
+            return None
+        best = max(fits, key=lambda f:(f['samples'], f['notes'], -f['mad_ms']))
+        # Repeating patterns may support two different song positions. A wider
+        # search is useful only if it resolves that ambiguity rather than guessing.
+        if any(abs(f['correction']-best['correction']) > .040 for f in fits):
+            return None
+        return best
 
     def observe_positions(self, timestamp, positions, *, evaluate=True, received_at=None):
         received_at = timestamp if received_at is None else received_at
@@ -321,38 +357,15 @@ class PhaseReacquirer:
             return None
         # Do not borrow pre-stall samples: they can otherwise keep reporting a
         # reassuring old correction for several seconds after synchronization is lost.
-        if len(self.rows) < 6 or len({r[0] for r in self.rows}) < 4:
-            return None
-        fits = []
-        centers = {error for _, _, candidates in self.rows for _, error in candidates}
-        for center in centers:
-            samples = []
-            for stamp, lane, candidates in self.rows:
-                matches = [(i, error) for i, error in candidates if abs(error-center) <= .018]
-                if len(matches) == 1:
-                    i, error = matches[0]
-                    samples.append((stamp, lane, i, error))
-            if (not ChartPhaseTracker._supported(samples, 6, 4) or
-                    not any(s[0] == timestamp for s in samples) or
-                    len(samples) < len(self.rows)*.75):
-                continue
-            grouped = {}
-            for _, lane, i, error in samples:
-                grouped.setdefault((lane, i), []).append(error)
-            errors = np.array([np.median(v) for v in grouped.values()])
-            estimate = float(np.median(errors))
-            mad = float(np.median(np.abs(errors-estimate)))
-            if mad > .009 or np.max(np.abs(errors-estimate)) > .020:
-                continue
-            fits.append({'correction':estimate, 'mad_ms':mad*1000,
-                         'notes':len(grouped), 'samples':len(samples),
-                         'frames':len({s[0] for s in samples})})
-        if not fits:
-            return None
-        best = max(fits, key=lambda f:(f['samples'], f['notes'], -f['mad_ms']))
-        # Repeating patterns may support two different song positions. A wider
-        # search is useful only if it resolves that ambiguity rather than guessing.
-        if any(abs(f['correction']-best['correction']) > .040 for f in fits):
+        best = self._fit_rows(self.rows, timestamp)
+        if best is None:
+            # When the game decelerates or catches up during a stall, older rows
+            # in the 1s window reflect transient drift. Accept a settled tail
+            # only once it spans at least 0.25s with consistent recent frames.
+            recent = [r for r in self.rows if timestamp-r[0] <= .45]
+            if len(recent) < len(self.rows) and recent and timestamp-recent[0][0] >= .25:
+                best = self._fit_rows(recent, timestamp)
+        if best is None:
             return None
         self.result = best
         return best
