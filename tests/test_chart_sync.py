@@ -299,6 +299,33 @@ class ChartSyncTests(unittest.TestCase):
     def test_white_loading_page_is_not_a_stage(self):
         self.assertIsNone(stage_state(np.full((720,1280,3),255,dtype=np.uint8)))
 
+    def test_native_720p_single_row_cyan_judgment_border_is_detected(self):
+        # Native 1280x720 renders a sharper white judgment-line core at y=588..591,
+        # so the upper cyan glow only satisfies R<180 on y=587 (~85% of columns).
+        frame = np.zeros((720,1280,3), dtype=np.uint8)
+        frame[587, 280:1000] = (188, 192, 116)
+        frame[588, 280:1000] = (220, 223, 194)
+        frame[589:592, 280:1000] = (242, 245, 245)
+        frame[592:594, 280:1000] = (204, 210, 131)
+        # Missing health bar reports an active stage with health loss (False).
+        self.assertIs(stage_state(frame), False)
+        # Intact green health bar reports True.
+        frame[36:47, 980:1170] = (80, 220, 90)
+        self.assertIs(stage_state(frame), True)
+
+    def test_stage_state_rejects_dimmed_line_and_scattered_cyan_rows(self):
+        # Dimmed judgment line behind a failure/pause modal must not match.
+        dimmed = np.zeros((720,1280,3), dtype=np.uint8)
+        dimmed[587, 280:1000] = (111, 112, 43)
+        dimmed[588, 280:1000] = (133, 134, 107)
+        self.assertIsNone(stage_state(dimmed))
+        # Disjoint cyan segments split across three rows (<70% per row) must not combine.
+        scattered = np.zeros((720,1280,3), dtype=np.uint8)
+        scattered[586, 280:520] = (200, 200, 100)
+        scattered[587, 520:760] = (200, 200, 100)
+        scattered[588, 760:1000] = (200, 200, 100)
+        self.assertIsNone(stage_state(scattered))
+
     def test_static_feature_never_locks(self):
         lock = FirstNoteLock()
         for i in range(20):
