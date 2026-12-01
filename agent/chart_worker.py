@@ -18,6 +18,15 @@ from chart_timing import compile_chart, first_anchor, GestureRecovery
 from online_errors import room_error
 from playback_controller import playback_options
 from playback_diagnostics import finalize_playback, timed_touch
+from playback_timer import (
+    HighResolutionTimer,
+    StopSignal,
+    configure_worker_native_logging,
+    inspect_native_log_file,
+    resolve_native_logging_mode,
+    summarize_event_timings,
+    wait_until,
+)
 
 
 def start_authorized_stage(controller, mode):
@@ -66,7 +75,8 @@ def prime_phase_recovery(recovery, trace):
     return len(eligible)
 
 
-def initialize_playback_backend(controllers, resource, bundle, connection_records=None):
+def initialize_playback_backend(controllers, resource, bundle, connection_records=None,
+                                *, native_logging_mode='file'):
     """Overlap independent queues, validating every backend before arming."""
     resource_job=resource.post_bundle(bundle)
     pending=[]
@@ -84,7 +94,10 @@ def initialize_playback_backend(controllers, resource, bundle, connection_record
         record['connected']=bool(connection.wait().succeeded)
         record['completion_observed_unix']=time.time()
         if not record['connected'] or not capture.wait().succeeded:
-            raise RuntimeError('演奏控制器连接或增强截图失败，请检查当前设备的截图增强和多点触控支持')
+            hint = ('（当前已关闭演奏原生文件日志，如需底层连接详情可设置 '
+                    'MAABANG_WORKER_NATIVE_LOG=file 后复现）'
+                    if native_logging_mode == 'off' else '')
+            raise RuntimeError('演奏控制器连接或增强截图失败，请检查当前设备的截图增强和多点触控支持' + hint)
         if controller.cached_image.shape != (720,1280,3):
             raise RuntimeError('演奏画面比例必须为 16:9')
     if not resource_job.wait().succeeded:
@@ -200,9 +213,8 @@ def play(config_path):
     from maa.custom_action import CustomAction
     from maa.resource import Resource
     from maa.tasker import Tasker
-    from maa.toolkit import Toolkit
     from maa.library import Library
-    from maa.define import MaaAdbScreencapMethodEnum, MaaAdbInputMethodEnum
+    from maa.define import LoggingLevelEnum, MaaAdbScreencapMethodEnum, MaaAdbInputMethodEnum
     from chart_sync import (FirstNoteLock, locate_note_y, stage_state,
                             ChartPhaseTracker, PhaseReacquirer, SlewedClock)
     import chart_sync
@@ -212,7 +224,6 @@ def play(config_path):
     cfg = json.loads(config_path.read_text(encoding='utf8'))
     online = cfg.get('start_mode') in ('online','online_click')
     output = config_path.parent
-    Toolkit.init_option(str(output))
     report = {'status':'preparing','events':[], 'phase_updates':[], 'startup_timings_ms':{}}
     report['implementation']={name:{'path':str(path),
         'sha256':hashlib.sha256(path.read_bytes()).hexdigest()}
@@ -222,6 +233,8 @@ def play(config_path):
     observer_stop = threading.Event()
     observer_start = threading.Event()
     observer_failed = threading.Event()
+    stop_signal = StopSignal(output/'stop', observer_failed,
+                             clock=lambda: time.perf_counter(), poll_interval_s=0.025)
     thread = None
     controller = None
     stage_confirmed = False
@@ -230,14 +243,20 @@ def play(config_path):
     last_start_frame = None
     start_trace = []
     phase_trace = []
+    logging_mode = 'file'
 
-    def stopped():
-        if (output/'stop').exists():
+    def stopped(allow_io=True):
+        reason = stop_signal.reason(allow_io=allow_io)
+        if reason == 'stop':
             raise RuntimeError('任务已停止')
-        if observer_failed.is_set():
+        if reason == 'observer':
             raise RuntimeError(report.get('observer_error','演出画面丢失'))
 
     try:
+        logging_mode = resolve_native_logging_mode(cfg.get('native_logging'))
+        logging_info = configure_worker_native_logging(
+            output, logging_mode, tasker_cls=Tasker, logging_level_cls=LoggingLevelEnum)
+        report['backend'] = dict(logging_info)
         raw = Path(cfg['chart']['path']).read_bytes()
         if hashlib.sha256(raw).hexdigest() != cfg['chart']['sha256']:
             raise ValueError('开演前谱面校验失败')
@@ -254,16 +273,21 @@ def play(config_path):
                       chart=cfg['chart'],anchor=[anchor_time,lane,color],
                       jitter_distribution='truncated_normal',jitter_sigma_divisor=3)
         options = playback_options(cfg['controller'])
-        report['backend']={'allowed_input_methods':options.input_methods,
+        extras = options.config.get('extras') if isinstance(options.config, dict) else None
+        enabled_extras = sorted(name for name, value in (extras or {}).items()
+                                if isinstance(value, dict) and value.get('enable') is True)
+        report['backend'].update({
+            'allowed_input_methods':options.input_methods,
             'input_source':options.input_source,
             'configured_input_methods':options.configured_input_methods,
             'discovered_input_methods':options.discovered_input_methods,
+            'enabled_extras':enabled_extras,
             'active_backend':None,'selection_evidence':'not_exposed_by_framework',
             'runtime_fallback':False,'pid':os.getpid(),
             'framework_version':Library.version(),
             'framework_library':str(Library.framework_libpath),
             'toolkit_library':str(Library.toolkit_libpath),
-            'native_log':str(output/'debug/maafw.log'),'connections':[]}
+            'connections':[]})
         controller = AdbController(options.adb_path,options.address,
                                    screencap_methods=MaaAdbScreencapMethodEnum.EmulatorExtras,
                                    input_methods=options.input_methods,config=options.config)
@@ -277,7 +301,9 @@ def play(config_path):
         bundle=root/'resource' if (root/'resource').is_dir() else root/'assets/resource'
         backend_started=time.perf_counter()
         try:
-            initialize_playback_backend((controller,observer),resource,bundle,report['backend']['connections'])
+            initialize_playback_backend((controller,observer),resource,bundle,
+                                        report['backend']['connections'],
+                                        native_logging_mode=logging_mode)
         finally:
             report['startup_timings_ms']['controllers_and_resource']=(time.perf_counter()-backend_started)*1000
         popup_frame=None
@@ -344,6 +370,8 @@ def play(config_path):
                 # not consume the short interval between note lock and first input.
                 observer_start.wait()
                 while not observer_stop.is_set():
+                    if stop_signal.poll_file(force=True):
+                        return
                     before = time.perf_counter()
                     frame=capture_observer_frame(observer,online)
                     if frame is not None:
@@ -454,108 +482,109 @@ def play(config_path):
         observer_start.set()
 
         def wait_event(event):
-            while True:
-                stopped()
-                now = time.perf_counter()
+            def target_at(now):
                 correction = clock.advance(now)
-                target = origin+event.time+correction
-                if now>=target:
-                    return now,target,correction
-                time.sleep(min(target-now,.005))
+                return origin+event.time+correction, correction
+            return wait_until(target_at, check_stop=stopped,
+                              clock=lambda: time.perf_counter(),
+                              sleeper=lambda seconds: time.sleep(seconds),
+                              spin_window_s=0.002, max_sleep_s=0.005, sleep_margin_s=0.0015)
 
-        for event in events:
-            if recovery.skip(event):
-                report['recoveries'][-1]['skipped_events'] += 1
-                continue
-            sent,target,correction = wait_event(event)
-            if sent-target>.15:
-                missed={'event':asdict(event),'late_ms':(sent-target)*1000,
-                        'skipped_events':0,'released_contacts':sorted(active)}
-                report['recoveries'].append(missed)
-                recovery_times = [t for t in recovery_times if sent-t < 10]
-                if sent-target>2 or len(recovery_times)>=3:
-                    report['deadline_miss']=missed
-                    raise RuntimeError('持续或过长的调度阻塞，无法安全恢复演奏')
-                recovery_times.append(sent)
-                # Release first, then measure whether the game advanced with
-                # the host clock. Neither the stall duration nor stale phase
-                # samples are evidence that it is safe to resume blind input.
-                released = set(active)
-                missed['release_inputs']=[]
-                for contact in sorted(active):
-                    stopped()
-                    # Never replay an up whose submission/completion is unknown.
-                    active.discard(contact)
-                    measured={'action':'up','contact':contact}
-                    missed['release_inputs'].append(measured)
-                    try:
-                        if not timed_touch(controller,'up',0,0,contact,measured):
-                            raise RuntimeError('恢复时释放触点失败')
-                    except Exception:
-                        report['input_failed']=True
-                        raise
-                with phase_guard:
-                    # The independent observer can keep capturing while a touch
-                    # blocks. Reuse only this stall's captures, in this origin.
-                    requested = time.perf_counter()
-                    evidence_since = max(target, phase_reset_at)-origin
-                    phase_recovery = PhaseReacquirer(tracker,requested-origin,clock.value,
-                                                     sent-target,evidence_since=evidence_since)
-                    missed['evidence_since'] = evidence_since
-                    missed['seeded_frames'] = prime_phase_recovery(phase_recovery,phase_trace)
-                while True:
-                    stopped()
-                    with phase_guard:
-                        synced = phase_recovery.result
-                        if synced is not None:
-                            missed['resync'] = {**synced, 'requested_at':requested-origin,
-                                'wait_ms':(time.perf_counter()-requested)*1000}
-                            # All contacts are up and past events are discarded.
-                            # Rebase once from fresh visual evidence; normal small
-                            # corrections retain the original bounded slewed clock.
-                            origin += synced['correction']
-                            tracker = ChartPhaseTracker(chart)
-                            clock = SlewedClock()
-                            phase_reset_at = time.perf_counter()
-                            phase_trace.clear()  # Cached timestamps belonged to the old origin.
-                            phase_recovery = None
-                            break
-                    if time.perf_counter()-requested > PhaseReacquirer.timeout:
-                        raise RuntimeError('卡顿后无法重新确认谱面同步，停止触控并保留现场')
-                    time.sleep(.005)
-                now = time.perf_counter()
-                correction = clock.advance(now)
-                recovery.begin(now-origin-correction,released)
+        with HighResolutionTimer(1) as timer:
+            report['timer'] = {**timer.status(), 'spin_window_ms': 2.0, 'stop_poll_ms': 25.0}
+            for event in events:
                 if recovery.skip(event):
-                    missed['skipped_events'] += 1
+                    report['recoveries'][-1]['skipped_events'] += 1
                     continue
                 sent,target,correction = wait_event(event)
-            x,y = round(197+147.7*event.lane+event.dx),round(event.y)
-            if event.action=='down':
-                active.add(event.contact)
-            elif event.action=='up':
-                active.discard(event.contact)
-            measured={**asdict(event),'late_ms':(sent-target)*1000,'phase_ms':correction*1000}
-            report['events'].append(measured)
-            try:
-                if not timed_touch(controller,event.action,x,y,event.contact,measured):
-                    raise RuntimeError('触控输入失败')
-            except Exception:
-                report['input_failed']=True
-                raise
-            if report['recoveries'] and 'resumed_at' not in report['recoveries'][-1]:
-                report['recoveries'][-1]['resumed_at']=event.time
-                report['recoveries'][-1]['resume_late_ms']=(sent-target)*1000
-        # Keep observing through the original chart end even if the omitted
-        # final tap/flick leaves no remaining input before the result wait.
-        if avoid_full_combo:
-            while True:
-                stopped()
-                now = time.perf_counter()
-                remaining = origin+cfg['chart']['duration']+clock.advance(now)-now
-                if remaining <= 0:
-                    break
-                time.sleep(min(remaining,.05))
+                if sent-target>.15:
+                    missed={'event':asdict(event),'late_ms':(sent-target)*1000,
+                            'skipped_events':0,'released_contacts':sorted(active)}
+                    report['recoveries'].append(missed)
+                    recovery_times = [t for t in recovery_times if sent-t < 10]
+                    if sent-target>2 or len(recovery_times)>=3:
+                        report['deadline_miss']=missed
+                        raise RuntimeError('持续或过长的调度阻塞，无法安全恢复演奏')
+                    recovery_times.append(sent)
+                    # Release first, then measure whether the game advanced with
+                    # the host clock. Neither the stall duration nor stale phase
+                    # samples are evidence that it is safe to resume blind input.
+                    released = set(active)
+                    missed['release_inputs']=[]
+                    for contact in sorted(active):
+                        stopped()
+                        # Never replay an up whose submission/completion is unknown.
+                        active.discard(contact)
+                        measured={'action':'up','contact':contact}
+                        missed['release_inputs'].append(measured)
+                        try:
+                            if not timed_touch(controller,'up',0,0,contact,measured):
+                                raise RuntimeError('恢复时释放触点失败')
+                        except Exception:
+                            report['input_failed']=True
+                            raise
+                    with phase_guard:
+                        # The independent observer can keep capturing while a touch
+                        # blocks. Reuse only this stall's captures, in this origin.
+                        requested = time.perf_counter()
+                        evidence_since = max(target, phase_reset_at)-origin
+                        phase_recovery = PhaseReacquirer(tracker,requested-origin,clock.value,
+                                                         sent-target,evidence_since=evidence_since)
+                        missed['evidence_since'] = evidence_since
+                        missed['seeded_frames'] = prime_phase_recovery(phase_recovery,phase_trace)
+                    while True:
+                        stopped()
+                        with phase_guard:
+                            synced = phase_recovery.result
+                            if synced is not None:
+                                missed['resync'] = {**synced, 'requested_at':requested-origin,
+                                    'wait_ms':(time.perf_counter()-requested)*1000}
+                                # All contacts are up and past events are discarded.
+                                # Rebase once from fresh visual evidence; normal small
+                                # corrections retain the original bounded slewed clock.
+                                origin += synced['correction']
+                                tracker = ChartPhaseTracker(chart)
+                                clock = SlewedClock()
+                                phase_reset_at = time.perf_counter()
+                                phase_trace.clear()  # Cached timestamps belonged to the old origin.
+                                phase_recovery = None
+                                break
+                        if time.perf_counter()-requested > PhaseReacquirer.timeout:
+                            raise RuntimeError('卡顿后无法重新确认谱面同步，停止触控并保留现场')
+                        time.sleep(.005)
+                    now = time.perf_counter()
+                    correction = clock.advance(now)
+                    recovery.begin(now-origin-correction,released)
+                    if recovery.skip(event):
+                        missed['skipped_events'] += 1
+                        continue
+                    sent,target,correction = wait_event(event)
+                x,y = round(197+147.7*event.lane+event.dx),round(event.y)
+                if event.action=='down':
+                    active.add(event.contact)
+                elif event.action=='up':
+                    active.discard(event.contact)
+                measured={**asdict(event),'late_ms':(sent-target)*1000,'phase_ms':correction*1000}
+                report['events'].append(measured)
+                try:
+                    if not timed_touch(controller,event.action,x,y,event.contact,measured):
+                        raise RuntimeError('触控输入失败')
+                except Exception:
+                    report['input_failed']=True
+                    raise
+                if report['recoveries'] and 'resumed_at' not in report['recoveries'][-1]:
+                    report['recoveries'][-1]['resumed_at']=event.time
+                    report['recoveries'][-1]['resume_late_ms']=(sent-target)*1000
+            # Keep observing through the original chart end even if the omitted
+            # final tap/flick leaves no remaining input before the result wait.
+            if avoid_full_combo:
+                while True:
+                    stopped()
+                    now = time.perf_counter()
+                    remaining = origin+cfg['chart']['duration']+clock.advance(now)-now
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(remaining,.05))
         report['status']='input_complete'
     except Exception as exc:
         report.update(status='error',error=str(exc))
@@ -563,6 +592,8 @@ def play(config_path):
         report['start_trace']=start_trace
         if lock is not None:
             report['start_points']=lock.points
+        report['timing_summary'] = summarize_event_timings(report['events'])
+        report.setdefault('backend', {}).update(inspect_native_log_file(output))
         observer_stop.set()
         observer_start.set()  # Release an armed observer even if start/lock failed.
         def save_diagnostics():

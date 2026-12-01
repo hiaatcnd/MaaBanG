@@ -19,6 +19,8 @@ from chart_store import ChartStore
 from costume_unlock import FlowError, normalized
 from live_policy import DIFFICULTIES
 from full_combo import ONLY_UNFC, ready_star_row
+from playback_timer import resolve_native_logging_mode
+from settlement import SettlementNavigator, SettlementPolicy, _frame_changed, _frame_thumbnail
 from song_catalog import RECOGNITION_BY_ID
 
 
@@ -294,7 +296,8 @@ class ChartLiveFlow(LiveFlow):
         config={'controller':self.controller.info,'chart':metadata,
                 'jitter':self.settings.jitter,'seed':secrets.randbits(32),
                 'avoid_full_combo':avoid_full_combo,
-                'start_mode':start_mode}
+                'start_mode':start_mode,
+                'native_logging':resolve_native_logging_mode(getattr(self.settings,'native_logging',None))}
         (destination/'config.json').write_text(json.dumps(config),encoding='utf8')
         worker_log=(destination/'worker.log').open('w',encoding='utf8')
         process=subprocess.Popen([sys.executable,'-X','utf8',str(Path(__file__).with_name('chart_worker.py')),
@@ -430,36 +433,36 @@ class ChartLiveFlow(LiveFlow):
 
     def settle_results(self):
         log('[谱面演出] 正在处理结算与奖励')
-        deadline=time.monotonic()+180
-        page=0
-        while time.monotonic()<deadline:
-            self.snap()
+        state={'page':0,'last_saved_thumb':None}
+
+        def handle_modals():
             if self.result_modals():
-                continue
+                return True
             if self.reco('LV_RankUp'):
-                self.tap(640,526);continue
+                self.tap(640,526)
+                return True
             if self.reco('LV_RewardModal') or self.reco('LV_RankReward'):
-                self.tap(640,602);continue
-            if self.reco('LV_TalkSkipConfirm'):
-                self.tap(770,448);continue
-            if self.reco('LV_TalkSkip'):
-                self.click('LV_TalkSkip');continue
-            if self.reco('LV_TalkMenu'):
-                self.click('LV_TalkMenu');continue
-            self.require_clear_notification_overlay()
-            if self.settlement_destination():
-                return
-            manual=bool(self.hit_text([680,314,170,160],'GREAT|GOOD|BAD|MISS'))
-            button=self.hit_text([940,602,274,100],'^下一步$|^确定$|^确认$|^关闭$')
-            if button:
-                if manual:
-                    page+=1
-                    self.save_frame(f'result_{self.report["completed_rounds"]+1}_{page}.png')
-                self.tap_hit(button)
-                self.pause(1)
-                continue
-            self.pause(1)
-        raise FlowError('未识别谱面演出结算页面，保留现场')
+                self.tap(640,602)
+                return True
+            return False
+
+        def on_frame():
+            if self.hit_text([680,314,170,160],'GREAT|GOOD|BAD|MISS'):
+                thumb=_frame_thumbnail(getattr(self,'image',None))
+                if thumb is None or _frame_changed(state['last_saved_thumb'],thumb):
+                    state['page']+=1
+                    state['last_saved_thumb']=thumb
+                    self.save_frame(f'result_{self.report["completed_rounds"]+1}_{state["page"]}.png')
+
+        SettlementNavigator(self, SettlementPolicy(
+            label='谱面演出',
+            destinations=self.settlement_destination,
+            handle_modals=handle_modals,
+            on_frame=on_frame,
+            timeout_s=180.0,
+            timeout_message='未识别谱面演出结算页面，保留现场',
+            fallback_wait_s=1.0,
+        )).run()
 
     def settlement_destination(self):
         return any(self.reco(n) for n in ('CU_HomeBand','LV_Menu','LV_TourHome','LV_TourSetup','LV_SongPage'))
