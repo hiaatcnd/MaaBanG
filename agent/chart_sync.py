@@ -15,8 +15,12 @@ def _corridor(lane):
 
 def stage_state(image):
     """None before stage; False after health loss; True for an intact start."""
-    line = image[587:589,280:1000]
-    if np.mean((line[:,:,0]>180) & (line[:,:,1]>180) & (line[:,:,2]<180)) < .7:
+    # Native 720p keeps a sharper white judgment-line core at y=588 than
+    # downscaled 1080p/1440p frames, leaving the upper cyan border on a single
+    # row (y=587). Require at least one horizontal row in y=586..588 to match.
+    line = image[586:589,280:1000]
+    cyan = (line[:,:,0]>180) & (line[:,:,1]>180) & (line[:,:,2]<180)
+    if np.max(np.mean(cyan, axis=1)) < .7:
         return None
     health = image[36:47,980:1170].astype(float)
     return bool(np.mean((health[:,:,1]>130) & (health[:,:,1]>health[:,:,2]*1.2)) > .9)
