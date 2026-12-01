@@ -18,6 +18,7 @@ from song_catalog import resolve_song
 from chart_sync import stage_state
 from full_combo import ONLY_UNFC, ready_star_row
 from live_policy import DIFFICULTIES
+from settlement import SettlementNavigator, SettlementPolicy
 
 
 UNCONFIRMED_PAGE_TIMEOUT = 8.
@@ -684,59 +685,65 @@ class OnlineLiveFlow(ChartLiveFlow):
 
     def settle_online(self,row):
         self.state('结算')
-        deadline=time.monotonic()+180
-        confirmed=bool(row.get('counted'))
-        overlay_since=None
-        while time.monotonic()<deadline:
-            self.snap()
-            if confirmed and self.room_disconnected():
+        state={'confirmed':bool(row.get('counted')),'group_saved':False,'group_seen':False}
+
+        def guard_frame():
+            if state['confirmed'] and self.room_disconnected():
                 self.recover_room()
-                return
-            if self.result_modals() or self.dismiss_talk():
-                continue
-            # A modal can leave the background Next button OCR-visible.
-            # Dismiss it before interpreting score/experience controls below.
-            modal_handled=False
+                return True
+            return False
+
+        def handle_modals():
+            if self.result_modals():
+                return True
             for node,point in [('LV_RankUp',(640,526)),('LV_RewardModal',(640,602)),
                                ('LV_RankReward',(640,602))]:
                 if self.reco(node):
                     self.tap(*point)
-                    modal_handled=True
-                    break
-            if modal_handled:
-                continue
-            if dialog_box(self.image) is not None:
-                overlay_since=overlay_since or time.monotonic()
-                if time.monotonic()-overlay_since>3:
-                    self.require_clear_notification_overlay()
-                self.pause(.2)
-                continue
-            overlay_since=None
+                    return True
+            return False
+
+        def on_frame():
             if self.hit_text([680,275,220,220],'GREAT|GOOD|BAD|MISS'):
-                if not confirmed:
+                if not state['confirmed']:
                     self.save_frame(f'judgment_attempt{self.report["attempts"]}.png')
                     row['judgment_text']=self.text([680,270,490,220])
                     row['status']='result_confirmed'
-                    confirmed=True
+                    state['confirmed']=True
                     self.count_result(row)
                     self.room_active=False
-            # Room selection has its own Confirm footer. Once a result is
-            # counted, returning there ends settlement; never start a new room.
-            if confirmed and (self.reco(self.home_node) or self.reco('LV_Menu') or self.reco('CU_HomeBand')):
-                return
-            group_result=self.settings.mode=='coop' and self.reco('OL_CoopGroupResult')
-            if group_result:
-                self.save_frame(f'group_result_attempt{self.report["attempts"]}.png')
-            # We are already settling a finished playback and have excluded
-            # overlays. Advance the footer without enumerating result titles.
-            button=self.hit_text([940,600,290,105],'^下一步$|^确定$|^确认$|^关闭$')
-            if button:
-                self.tap_hit(button)
-                if confirmed:
-                    self.room_active=False
-                continue
-            self.pause(.4)
-        raise FlowError('联网演出结算超时，保留现场')
+            if self.settings.mode=='coop' and self.reco('OL_CoopGroupResult'):
+                state['group_seen']=True
+                if not state['group_saved']:
+                    self.save_frame(f'group_result_attempt{self.report["attempts"]}.png')
+                    state['group_saved']=True
+
+        def destinations():
+            return bool(self.reco(self.home_node) or self.reco('LV_Menu') or self.reco('CU_HomeBand'))
+
+        def after_footer_click():
+            if state['confirmed']:
+                self.room_active=False
+
+        SettlementNavigator(self, SettlementPolicy(
+            label=self.online_label,
+            destinations=destinations,
+            guard_frame=guard_frame,
+            handle_modals=handle_modals,
+            handle_talk=self.dismiss_talk,
+            on_frame=on_frame,
+            can_finish=lambda: state['confirmed'],
+            allow_back_now=lambda: state['confirmed'] or state['group_seen'],
+            after_footer_click=after_footer_click,
+            footer_roi=(940,600,290,105),
+            unknown_dialog_grace_s=3.0,
+            require_clear_before_destination=False,
+            fallback_wait_s=0.4,
+            timeout_s=180.0,
+            timeout_message='联网演出结算超时，保留现场',
+            dialog_box_fn=dialog_box,
+            clock=time.monotonic,
+        )).run()
 
     def matching_cancel_button(self, box):
         """Only cancel an identified matchmaking dialog, never its background."""

@@ -9,6 +9,7 @@ from chart_live import ChartLiveFlow
 from chart_policy import ChartOptions, ChartSelection
 from costume_unlock import FlowError, normalized
 from mining_policy import DIFFICULTIES, star_state, pending_difficulties
+from settlement import SettlementNavigator, SettlementPolicy
 from song_catalog import BY_ID, available_difficulties
 
 
@@ -553,31 +554,30 @@ class ChallengeMiningFlow(MiningLiveFlow):
         return False
 
     def settle_results(self):
-        deadline = time.monotonic()+180
-        while time.monotonic() < deadline:
-            self.snap()
+        def handle_modals():
             if self.result_modals():
-                continue
-            if any(self.reco(node) for node in ('MN_StageSelect','MN_ChallengeSelect','CU_HomeBand','LV_Menu')):
-                self.require_clear_notification_overlay()
-                return
-            if self.reco('LV_TalkSkipConfirm'):
-                self.tap(770,448)
-            elif self.reco('LV_TalkSkip'):
-                self.click('LV_TalkSkip')
-            elif self.reco('LV_TalkMenu'):
-                self.click('LV_TalkMenu')
-            elif self.reco('LV_RankUp'):
+                return True
+            if self.reco('LV_RankUp'):
                 self.tap(640,526)
-            elif self.reco('LV_RewardModal') or self.reco('LV_RankReward'):
+                return True
+            if self.reco('LV_RewardModal') or self.reco('LV_RankReward'):
                 self.tap(640,602)
-            elif self.login_reward_page() or any(self.reco(n) for n in ('LV_Rewards','LV_Experience','LV_EventResult')) or self.hit_text(
-                    [680,314,170,160],'GREAT|GOOD|BAD|MISS') or self.hit_text([110,270,175,180],'获得活动|获得徽章|演出报酬'):
-                hit = self.hit_text([940,600,280,105],'^下一步$|^确定$')
-                if hit:
-                    self.tap_hit(hit)
-            self.pause(.5)
-        raise FlowError('舞台挑战结算未返回舞台选择')
+                return True
+            return False
+
+        def destinations():
+            return any(self.reco(node) for node in (
+                'MN_StageSelect','MN_ChallengeSelect','CU_HomeBand','LV_Menu'))
+
+        SettlementNavigator(self, SettlementPolicy(
+            label='舞台挑战',
+            destinations=destinations,
+            handle_modals=handle_modals,
+            footer_roi=(940,600,280,105),
+            timeout_s=180.0,
+            timeout_message='舞台挑战结算未返回舞台选择',
+            fallback_wait_s=0.5,
+        )).run()
 
     def run(self):
         self.navigate_menu()

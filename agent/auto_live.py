@@ -18,6 +18,7 @@ from live_effects import LiveEffectsMixin
 from frame_recognition import FrameRecognitionMixin
 from live_policy import (LiveOptions, DIFFICULTIES, parse_auto_remaining,
                          fire_for_song, round_stop_reason)
+from settlement import SettlementNavigator, SettlementPolicy
 
 OPTION_NODES = {key: 'LV_' + suffix for key, suffix in (
     ('mode','Mode'), ('song','Song'), ('difficulty','Difficulty'), ('from_favorites','FromFavorites'),
@@ -297,11 +298,9 @@ class LiveFlow(FrameRecognitionMixin, LiveEffectsMixin, FeverSettingsMixin, Song
 
     def settle_results(self):
         log('[自动演出] 正在处理结算与奖励')
-        deadline=time.monotonic()+180
-        while time.monotonic()<deadline:
-            self.snap()
+        def handle_modals():
             if self.dismiss_daily_reward():
-                continue
+                return True
             if self.reco('LV_EventPointReward'):
                 # Event milestone rewards use a shorter modal than rank rewards.
                 # Locate its own confirmation before considering the page behind it.
@@ -309,36 +308,29 @@ class LiveFlow(FrameRecognitionMixin, LiveEffectsMixin, FeverSettingsMixin, Song
                 if button:
                     self.tap_hit(button)
                 self.pause(2)
-                continue
+                return True
             if self.reco('LV_RankUp'):
                 self.tap(640,526)
                 self.pause(2)
-                continue
+                return True
             if self.reco('LV_RewardModal') or self.reco('LV_RankReward'):
                 self.tap(640,602)
                 self.pause(2)
-                continue
-            if self.reco('LV_TalkSkipConfirm'):
-                self.tap(770,448)
-                self.pause(2)
-                continue
-            if self.reco('LV_TalkSkip'):
-                self.click('LV_TalkSkip')
-                continue
-            if self.reco('LV_TalkMenu'):
-                self.click('LV_TalkMenu')
-                continue
-            self.require_clear_notification_overlay()
-            if (self.reco('CU_HomeBand') or self.reco('LV_Menu') or self.reco('LV_TourHome') or
-                    self.reco('LV_TourSetup') or self.reco('LV_SongPage')):
-                return
-            button=self.hit_text([940,602,274,100], '^下一步$|^确定$|^确认$|^关闭$')
-            if button:
-                self.tap_hit(button)
-                self.pause(2)
-                continue
-            self.pause(2)
-        raise FlowError('未识别演出结算页面，保留现场')
+                return True
+            return False
+
+        def destinations():
+            return any(self.reco(node) for node in (
+                'CU_HomeBand','LV_Menu','LV_TourHome','LV_TourSetup','LV_SongPage'))
+
+        SettlementNavigator(self, SettlementPolicy(
+            label='自动演出',
+            destinations=destinations,
+            handle_modals=handle_modals,
+            timeout_s=180.0,
+            timeout_message='未识别演出结算页面，保留现场',
+            fallback_wait_s=2.0,
+        )).run()
 
     def login_reward_page(self):
         return bool(self.reco('LV_LoginCampaign') and
