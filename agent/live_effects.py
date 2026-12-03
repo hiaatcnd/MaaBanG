@@ -40,9 +40,10 @@ class LiveEffectsMixin:
             if 460 <= x < 710 and x + w <= 720:
                 cut_in_labels.append(text)
         label = ''.join(selector)
-        if label == 'OFF':
+        clean_label = re.sub(r'[★☆♪♫•·]+', '', label)
+        if clean_label == 'OFF':
             background = 'off'
-        elif 'OFF' not in label and re.search(r'[23]D|MV|^ON$|^演奏$', label):
+        elif 'OFF' not in clean_label and re.search(r'[23]D|MV|^ON$|^演奏$', clean_label):
             background = 'on'
         elif not label and np.mean(np.all(self.image[620:680, 110:320] > 245, axis=2)) > .98:
             # No playable MV is a property of this song/page, not the live mode.

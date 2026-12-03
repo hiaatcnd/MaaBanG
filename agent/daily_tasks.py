@@ -62,6 +62,8 @@ class DailyFlow(NotificationMixin, CostumeFlow):
                 self.tap(509,582)
             elif self.reco("DY_FreeConfirm"):
                 self.tap(509,476)
+            elif self.reco("DY_MenuHeader"):
+                break
             else:
                 self.require_clear_notification_overlay()
                 break
@@ -212,7 +214,10 @@ class DailyFlow(NotificationMixin, CostumeFlow):
             # Relationship cards push the shared claim button below the header.
             button = self.hit_text([1020,100,252,190], "^(?:全部领取|一键领取)$")
             if not button:
-                if self.hit_text([950,580,282,76], "^创建邀请码$|^输入邀请码$"):
+                if (self.hit_text([950,580,282,76], "^创建邀请码$|^输入邀请码$")
+                        or self.hit_text([260,125,1000,65], "^创建邀请码$|^输入邀请码$")
+                        or (self.hit_text([1060,580,190,85], "^复制$")
+                            and self.hit_text([300,185,950,470], "邦友邀请|邀请码"))):
                     self.report.setdefault('skipped_missions',[]).append({'category':category,'reason':'invitation_not_linked'})
                     log(f'[任务奖励] {category}：未建立邀请关系，跳过')
                     return  # No existing invitation relationship, hence no rewards to claim.
@@ -226,7 +231,17 @@ class DailyFlow(NotificationMixin, CostumeFlow):
             enabled = np.median(self.image[y+2:y+h-2, max(1020,x-25):x-7]) > 220
             if not enabled:
                 return
-            self.tap_hit(button)
+            # Confirm the enabled claim button on a second settled frame so a
+            # tab-transition flash or animation cannot cause a missed/stale tap.
+            time.sleep(.15)
+            self.wait("DY_MissionHeader")
+            confirmed_button = self.hit_text([1020,100,252,190], "^(?:全部领取|一键领取)$")
+            if not confirmed_button:
+                continue
+            cx,cy,cw,ch = confirmed_button.box
+            if np.median(self.image[cy+2:cy+ch-2, max(1020,cx-25):cx-7]) <= 220:
+                return
+            self.tap_hit(confirmed_button)
             self.finish_claim("DY_MissionHeader")
             self.report["claims"].append(category)
             log(f"[任务奖励] {category}：本批奖励领取已确认")

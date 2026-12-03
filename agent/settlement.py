@@ -32,6 +32,12 @@ def _frame_changed(before, after, threshold=1.5):
     return float(np.mean(np.abs(before - after))) >= threshold
 
 
+def _is_black_frame(image):
+    if not isinstance(image, np.ndarray) or image.size == 0:
+        return False
+    return float(image.mean()) < 4.0
+
+
 def _boxes_close(left, right, tolerance=4):
     if left is None or right is None or len(left) != 4 or len(right) != 4:
         return False
@@ -347,6 +353,11 @@ class SettlementNavigator:
                             _pause(self.flow, policy.accelerate_wait_s)
                             continue
                     else:
+                        # Never queue BACK on a black fade/loading frame or on
+                        # the Home screen (where BACK opens the exit-game prompt).
+                        if _is_black_frame(getattr(self.flow, 'image', None)) or self.flow.reco('CU_HomeBand'):
+                            _pause(self.flow, policy.accelerate_wait_s)
+                            continue
                         if self._send_back():
                             self._next_step = 'accelerate'
                             _pause(self.flow, policy.back_wait_s)

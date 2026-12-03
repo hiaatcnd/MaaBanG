@@ -156,9 +156,30 @@ class SkillPracticeFlow(DailyFlow):
                 self.click('CU_HomeBand')
             self.click('MN_TrainingEntry')
         self.wait('MN_Members')
-        self.click('SP_Tab')
+        self.switch_to_skill_tab()
         self.select_all_filters(materials=False)
         self.ensure_filter()
+
+    def switch_to_skill_tab(self):
+        """Confirm arrival at the skill-practice tab before opening its filter."""
+        for attempt in range(3):
+            self.check_stop()
+            if self.reco('SP_Filter'):
+                return
+            self.require_clear_notification_overlay()
+            if attempt:
+                log(f'[同名成员技能升级] 技能练习标签页未生效，重新识别后补点 {attempt}/2')
+            self.click('SP_Tab')
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                self.snap()
+                self.require_clear_notification_overlay()
+                if self.reco('SP_Filter'):
+                    return
+                time.sleep(.2)
+            if not self.reco('MN_Members'):
+                raise FlowError('切换技能练习标签页后页面异常，停止操作')
+        raise FlowError('未确认切换到技能练习标签页，已达到补点上限')
 
     def select_all_filters(self, *, materials):
         """Reset the target and lounge filters once each via the game's global toggle."""
@@ -436,10 +457,30 @@ class SkillPracticeFlow(DailyFlow):
 
     def submit_batch(self, row):
         self.require_material_page()
+        expected_preview = self.preview()
         row['status'] = 'opening_confirmation'
         self.save_report()
-        self.click('SP_Submit')
-        self.wait('SP_Confirm')
+        # Opening the confirmation modal does not consume cards yet. Retry only
+        # if the dialog never appeared and the material page & preview are intact.
+        for attempt in range(3):
+            self.check_stop()
+            if attempt:
+                log(f'[同名成员技能升级] 技能练习确认弹窗未出现，确认原页面未变化后补点 {attempt}/2')
+            self.click('SP_Submit')
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                self.snap()
+                if self.reco('SP_Confirm'):
+                    break
+                time.sleep(.2)
+            if self.reco('SP_Confirm'):
+                break
+            self.require_clear_notification_overlay()
+            self.require_material_page()
+            if self.preview() != expected_preview:
+                raise FlowError('打开确认弹窗前技能经验预览发生变化，不重复点击')
+        else:
+            raise FlowError('页面识别超时：SP_Confirm')
         # The text can be recognized during the modal's entrance animation,
         # before its button accepts input. Observe the settled dialog first.
         time.sleep(.6)
@@ -610,8 +651,8 @@ class SkillPracticeFlow(DailyFlow):
         if normalized(hit.text).rstrip('。.！!') != '没有可以进行技能练习的成员':
             return False
         x, y, w, h = map(int, hit.box)
-        if not (470 <= x and x+w <= 970 and 375 <= y and y+h <= 430
-                and 260 <= w <= 460 and 16 <= h <= 40):
+        if not (470 <= x and x+w <= 970 and 370 <= y and y+h <= 440
+                and 260 <= w <= 460 and 16 <= h <= 52):
             return False
         copy = self.image.copy()
         copy[y-4:y+h+4, x-4:x+w+4] = 255
