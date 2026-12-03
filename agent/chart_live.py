@@ -2,11 +2,14 @@
 from task_logging import log, finish, failure
 from dataclasses import asdict
 import json
+import os
 from pathlib import Path
+from queue import Queue
 import re
 import secrets
 import subprocess
 import sys
+from threading import Thread
 import time
 from types import SimpleNamespace
 
@@ -39,9 +42,48 @@ class ChartLiveFlow(LiveFlow):
                        'completed_rounds':0,'refills':[]}
         self.selection = None
 
+    def _ensure_frame_saver(self):
+        queue = getattr(self, '_frame_save_queue', None)
+        if queue is None:
+            queue = Queue()
+            self._frame_save_queue = queue
+            def writer():
+                from PIL import Image
+                while True:
+                    item = queue.get()
+                    if item is None:
+                        queue.task_done()
+                        return
+                    path, rgb = item
+                    try:
+                        Image.fromarray(rgb).save(path)
+                    except Exception:
+                        pass
+                    finally:
+                        queue.task_done()
+            thread = Thread(target=writer, name='chart-frame-saver', daemon=True)
+            thread.start()
+            self._frame_save_thread = thread
+        return queue
+
     def save_frame(self, name):
-        from PIL import Image
-        Image.fromarray(self.image[:,:,::-1]).save(self.output/name)
+        rgb = self.image[:, :, ::-1].copy()
+        self._ensure_frame_saver().put((self.output / name, rgb))
+
+    def flush_saved_frames(self, timeout=5.0, *, close=False):
+        queue = getattr(self, '_frame_save_queue', None)
+        if queue is None:
+            return
+        deadline = time.monotonic() + timeout
+        while queue.unfinished_tasks and time.monotonic() < deadline:
+            time.sleep(0.01)
+        if close:
+            thread = getattr(self, '_frame_save_thread', None)
+            queue.put(None)
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            self._frame_save_queue = None
+            self._frame_save_thread = None
 
     def choose_difficulty_exact(self, requested, centers=(714,826,939,1051,1185), y=540):
         if self.selected_difficulty(centers,y)!=requested:
@@ -292,22 +334,44 @@ class ChartLiveFlow(LiveFlow):
         start_mode=self.playback_start_mode()
         destination=self.output/(f'attempt{self.report["attempts"]}_playback' if online else
                                  f'round{self.report["completed_rounds"]+1}_song{index}')
-        destination.mkdir()
-        config={'controller':self.controller.info,'chart':metadata,
-                'jitter':self.settings.jitter,'seed':secrets.randbits(32),
-                'avoid_full_combo':avoid_full_combo,
-                'start_mode':start_mode,
-                'native_logging':resolve_native_logging_mode(getattr(self.settings,'native_logging',None))}
-        (destination/'config.json').write_text(json.dumps(config),encoding='utf8')
-        worker_log=(destination/'worker.log').open('w',encoding='utf8')
-        process=subprocess.Popen([sys.executable,'-X','utf8',str(Path(__file__).with_name('chart_worker.py')),
-                                  str(destination/'config.json')],stdout=worker_log,stderr=subprocess.STDOUT,
-                                  creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        prewarmed=(self._take_prewarmed_worker(destination)
+                   if online and hasattr(self,'_take_prewarmed_worker') else None)
+        start_token='start'
+        if prewarmed is not None:
+            process=prewarmed['process']
+            worker_log=prewarmed['log']
+            start_token=prewarmed['attempt_id']
+            job_payload={'chart':metadata,'jitter':self.settings.jitter,
+                         'seed':secrets.randbits(32),'avoid_full_combo':avoid_full_combo,
+                         'attempt_id':start_token}
+            tmp_job=destination/'job.tmp'
+            tmp_job.write_text(json.dumps(job_payload),encoding='utf8')
+            os.replace(tmp_job,destination/'job.json')
+            timings['prewarmed']=True
+        else:
+            destination.mkdir(exist_ok=True)
+            for stale in ('armed','start','stop','standby_ready','job.json','job.tmp'):
+                try:
+                    (destination/stale).unlink()
+                except FileNotFoundError:
+                    pass
+            config={'controller':self.controller.info,'chart':metadata,
+                    'jitter':self.settings.jitter,'seed':secrets.randbits(32),
+                    'avoid_full_combo':avoid_full_combo,
+                    'start_mode':start_mode,
+                    'native_logging':resolve_native_logging_mode(getattr(self.settings,'native_logging',None))}
+            (destination/'config.json').write_text(json.dumps(config),encoding='utf8')
+            worker_log=(destination/'worker.log').open('w',encoding='utf8')
+            process=subprocess.Popen([sys.executable,'-X','utf8',str(Path(__file__).with_name('chart_worker.py')),
+                                      str(destination/'config.json')],stdout=worker_log,stderr=subprocess.STDOUT,
+                                      creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            timings['prewarmed']=False
         try:
             spawned_at=time.perf_counter()
             timings['before_worker_spawn']=(spawned_at-preparation_started)*1000
             deadline=time.monotonic()+60
-            while not (destination/'armed').exists():
+            armed_file=destination/'armed'
+            while not armed_file.exists():
                 self.check_stop()
                 if online:
                     self.monitor_online_worker(destination)
@@ -318,7 +382,11 @@ class ChartLiveFlow(LiveFlow):
                     except (OSError,ValueError):
                         pass
                     raise FlowError(f'演奏进程准备失败{("："+detail) if detail else ""}，详见 {destination}/worker.log')
-                self.pause(.1)
+                self.pause(.025)
+            if prewarmed is not None:
+                armed_token=armed_file.read_text(encoding='utf8').strip()
+                if armed_token!=start_token:
+                    raise FlowError('预热演奏进程就绪令牌不匹配')
             ready_at=time.perf_counter()
             timings['wait_worker_ready']=(ready_at-spawned_at)*1000
             balance=self.verify_chart_start(index,selection,amount)
@@ -331,6 +399,8 @@ class ChartLiveFlow(LiveFlow):
                     raise FlowError('开演前已 FC 星标发生变化或无法确认，请重新启动任务')
             verified_at=time.perf_counter()
             timings['final_verification']=(verified_at-ready_at)*1000
+            if online and hasattr(self,'mark_ready_submit_frame'):
+                self.mark_ready_submit_frame(selection)
             if balance is not None:
                 row['cp_before' if self.settings.mode=='challenge' else 'fire_before']=balance
             self.save_frame(f'ready_attempt{self.report["attempts"]}.png' if online else
@@ -341,7 +411,7 @@ class ChartLiveFlow(LiveFlow):
                 # The final checks and diagnostic capture must finish within the
                 # matching budget. Grant the ready wait before authorizing input.
                 clock.begin_ready_wait(time.monotonic())
-            (destination/'start').write_text('start')
+            (destination/'start').write_text(start_token,encoding='utf8')
             row['status']='submitted'
             authorized_at=time.perf_counter()
             timings['save_and_authorize']=(authorized_at-verified_at)*1000
@@ -350,6 +420,11 @@ class ChartLiveFlow(LiveFlow):
             if online:
                 self.submit_online_ready(selection)
                 timings['submit_online_ready']=(time.perf_counter()-authorized_at)*1000
+                log(f'[联网演出] 准备耗时：进程 {timings.get("wait_worker_ready", 0):.0f}ms，'
+                    f'复核 {timings.get("final_verification", 0):.0f}ms，'
+                    f'授权 {timings.get("save_and_authorize", 0):.0f}ms，'
+                    f'提交准备 {timings.get("submit_online_ready", 0):.0f}ms'
+                    f'（预热={bool(timings.get("prewarmed"))}）')
             deadline=time.monotonic()+metadata['duration']+(270 if start_mode in ('online','online_click') else 90)
             next_progress=time.monotonic()+30
             while process.poll() is None:
@@ -539,6 +614,11 @@ class ChartLive(CustomAction):
             failure(label, exc, context)
             return False
         finally:
+            if flow and hasattr(flow, 'stop_prewarmed_worker'):
+                try:
+                    flow.stop_prewarmed_worker()
+                except Exception:
+                    pass
             (destination/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf8')
             if flow and flow.image is not None and report['status']=='error':
                 try:
@@ -546,3 +626,8 @@ class ChartLive(CustomAction):
                 except Exception:
                     pass
                 flow.save_frame('error.png')
+            if flow and hasattr(flow, 'flush_saved_frames'):
+                try:
+                    flow.flush_saved_frames(close=True)
+                except Exception:
+                    pass
