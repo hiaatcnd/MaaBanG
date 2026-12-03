@@ -33,12 +33,47 @@ def _edit_distance(left, right):
     return previous[-1]
 
 
-def final_song(title, band=''):
+def final_song_candidates(title, band=''):
+    exact_key=title_key(title)
+    matches=[song for song in RECOGNITION_BY_ID.values() if exact_key in
+             {title_key(v) for v in recognition_titles(song)}]
+    if not matches:
+        key = recognition_key(title)
+        if key:
+            matches = [song for song in RECOGNITION_BY_ID.values()
+                       if key in {recognition_key(v) for v in recognition_titles(song)}]
+    if len(matches) > 1 and band:
+        narrowed = [s for s in matches if recognition_key(band) in
+                    {recognition_key(v) for v in (s.get('band',''),*s.get('band_aliases',[]))}]
+        if narrowed:
+            matches = narrowed
+    return matches
+
+
+def disambiguating_difficulty(candidates, current_difficulty=None):
+    """Return a difficulty whose chart level uniquely distinguishes all candidates."""
+    order = [d for d in ('hard', 'normal', 'easy', 'expert', 'special') if d != current_difficulty]
+    for difficulty in order:
+        levels = [song.get('difficulties', {}).get(difficulty, {}).get('level') for song in candidates]
+        if all(level is not None for level in levels) and len(set(levels)) == len(candidates):
+            return difficulty
+    return None
+
+
+def final_song(title, band='', *, difficulty=None, level=None, special_visible=None):
     error = f'最终歌曲无法唯一识别：{title} / {band}'
     def disambiguate(matches):
         if len(matches)>1 and band:
             matches=[s for s in matches if recognition_key(band) in
                      {recognition_key(v) for v in (s.get('band',''),*s.get('band_aliases',[]))}]
+        if len(matches)>1 and special_visible is not None:
+            narrowed=[s for s in matches if ('special' in s.get('difficulties',{}))==bool(special_visible)]
+            if narrowed:
+                matches=narrowed
+        if len(matches)>1 and difficulty and level is not None:
+            narrowed=[s for s in matches if s.get('difficulties',{}).get(difficulty,{}).get('level')==level]
+            if narrowed:
+                matches=narrowed
         if len(matches)!=1:
             raise ValueError(error)
         return matches[0]

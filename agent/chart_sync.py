@@ -97,6 +97,15 @@ def locate_note_y(image, lane, color='cyan'):
         # visible. Use the pale center only for otherwise missing note heads.
         candidates += [y for y in candidates_for(pale)
                        if not any(abs(y-original) <= 18 for original in candidates)]
+        if color == 'green':
+            # Pure saturated green slide heads can sit slightly below G=220
+            # (e.g. BGR=[3,218,2]). Keep strong green chroma above dimmer slide
+            # ribbons (G <= 194) and only fill heads missed by the primary masks.
+            sat_dim = ((green > 200) & (blue < 180) & (red < 180) &
+                       (green.astype(np.int16)-blue > 35) &
+                       (green.astype(np.int16)-red > 35))
+            candidates += [y for y in candidates_for(sat_dim)
+                           if not any(abs(y-original) <= 18 for original in candidates)]
     return max(candidates) if candidates else None
 
 

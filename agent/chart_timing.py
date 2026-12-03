@@ -206,7 +206,11 @@ def compile_chart(chart, *, seed=0, jitter_ms=0., position_jitter=0.,
         if kind not in ('Single', 'Long', 'Slide', 'Directional'):
             raise ValueError(f'Unsupported gesture: {kind}')
         points = note.get('connections', [note])
-        if not points or (kind in ('Long', 'Slide') and len(points) < 2):
+        # Official charts (e.g. song 792 EXPERT beat 124) can contain a
+        # single-point non-hidden Slide. Compile it as a single tap/flick while
+        # still rejecting empty connections, hidden-only slides, or 1-point Longs.
+        if (not points or (kind == 'Long' and len(points) < 2)
+                or (kind == 'Slide' and len(points) == 1 and points[0].get('hidden'))):
             raise ValueError('Missing gesture points')
         knots = []
         for p in points:
@@ -221,7 +225,7 @@ def compile_chart(chart, *, seed=0, jitter_ms=0., position_jitter=0.,
         if any(p.get('flick') for p in points[:-1]):
             raise ValueError('Interior flick is not supported')
         first, last = knots[0][0], knots[-1][0]
-        motion_delay = slide_motion_delay if kind == 'Slide' else 0.
+        motion_delay = slide_motion_delay if kind == 'Slide' and len(knots) > 1 else 0.
         motion_knots = [(t+motion_delay,lane) for t,lane in knots]
         last += motion_delay
         if first not in shifts:

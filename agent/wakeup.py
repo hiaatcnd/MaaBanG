@@ -253,6 +253,16 @@ class WakeupFlow(DailyFlow):
                 return False
         return True
 
+    def active_menu_button(self):
+        match = self.reco('DY_MenuButton')
+        if not match:
+            return None
+        x, y, w, h = match.box
+        area = self.image[y:y+h, x:x+w]
+        if not area.size or float(np.mean(area.min(axis=2) > 225)) < .25:
+            return None
+        return match
+
     def save_frame(self, name):
         if self.image is not None:
             from PIL import Image
@@ -288,7 +298,7 @@ class WakeupFlow(DailyFlow):
         deadline = time.monotonic() + self.timeout
         unknown_since = None
         previous = None
-        repeats = home_frames = 0
+        repeats = home_frames = menu_return_attempts = 0
         fallback = StartupFallback()
         member_intro = StartupMemberIntro()
         while time.monotonic() < deadline:
@@ -306,6 +316,27 @@ class WakeupFlow(DailyFlow):
                         mode = 'click'
                 self.record('recognition', mode=mode, label=label, modal=box,
                             hits=[dict(text=hit.text, box=list(hit.box), score=float(hit.score)) for hit in hits])
+                if box is not None:
+                    bx, by, bw, bh = box
+                    in_box = [h for h in hits if bx <= h.box[0] and h.box[0]+h.box[2] <= bx+bw
+                              and by <= h.box[1] and h.box[1]+h.box[3] <= by+bh]
+                    menu_title = any(normalized(h.text) == '菜单' and h.box[1] < by + min(115, bh * .3)
+                                     for h in in_box)
+                    home_hits = [h for h in in_box if normalized(h.text) == '主页']
+                    if menu_title and len(home_hits) == 1 and self.reco('DY_MenuHeader'):
+                        member_intro.close()
+                        fallback.suspend()
+                        if menu_return_attempts >= 3:
+                            raise FlowError('菜单返回主页点击后未生效，保留现场')
+                        self.save_frame(f'{len(self.report["steps"]):03d}-菜单返回主页.png')
+                        self.tap_hit(home_hits[0])
+                        menu_return_attempts += 1
+                        self.report['steps'].append(dict(action='菜单返回主页'))
+                        self.save_report()
+                        log('[开始唤醒] 已打开游戏菜单，点击返回主页')
+                        previous, unknown_since, home_frames = None, None, 0
+                        pause(1, self.check_stop)
+                        continue
                 if mode == 'blocked':
                     raise FlowError(label)
                 if mode != 'unknown' or box is not None:
@@ -339,6 +370,7 @@ class WakeupFlow(DailyFlow):
                 elif self.clear_home() and mode != 'wait':
                     member_intro.close()
                     fallback.suspend()
+                    menu_return_attempts = 0
                     home_frames += 1
                     if home_frames >= 3:
                         self.require_game_foreground()
@@ -349,6 +381,21 @@ class WakeupFlow(DailyFlow):
                     continue
                 home_frames = 0
                 now = time.monotonic()
+                if mode == 'unknown' and box is None and not member_intro.active:
+                    menu_btn = self.active_menu_button()
+                    if menu_btn is not None:
+                        fallback.suspend()
+                        if menu_return_attempts >= 3:
+                            raise FlowError('已识别游戏内菜单按钮但未能返回主页，保留现场')
+                        self.save_frame(f'{len(self.report["steps"]):03d}-打开菜单返回主页.png')
+                        self.tap_hit(menu_btn)
+                        menu_return_attempts += 1
+                        self.report['steps'].append(dict(action='打开菜单返回主页'))
+                        self.save_report()
+                        log('[开始唤醒] 游戏已在游戏内子页面，正在通过菜单返回主页')
+                        previous, unknown_since = None, None
+                        pause(1, self.check_stop)
+                        continue
                 if mode == 'unknown' and box is None and member_intro.start(hits, now):
                     unknown_since = None
                     fallback.suspend()

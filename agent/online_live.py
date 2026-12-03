@@ -15,7 +15,8 @@ import numpy as np
 from chart_live import ChartLiveFlow
 from chart_policy import COOP_ROOMS, COOP_ROOM_GROUPS, VERSUS_ROOMS, CURRENT_SONG
 from costume_unlock import FlowError, normalized
-from online_policy import RoomClock, RoomInterrupted, retry_delay, final_song, final_selection
+from online_policy import (RoomClock, RoomInterrupted, retry_delay, final_song,
+                           final_song_candidates, disambiguating_difficulty, final_selection)
 from online_errors import has_modal_overlay, match_shared_ocr_node, room_error as recognize_room_error
 from notifications import dialog_box
 from playback_timer import resolve_native_logging_mode
@@ -578,6 +579,50 @@ class OnlineLiveFlow(ChartLiveFlow):
                     raise FlowError('联网房间出现未知页面超过30秒')
             self.pause(.25)
 
+    def _read_final_level(self):
+        match=re.search(r'(?:lv\.?)?\s*(\d{1,2})\b',self.text([108,578,95,34]),re.I)
+        return int(match.group(1)) if match else None
+
+    def _resolve_ambiguous_final_song(self,title,expected_id=None):
+        candidates=final_song_candidates(title)
+        if len(candidates)<=1:
+            return None,False
+        labels=self.ocr([540,550,452,65],'EASY|NORMAL|HARD|EXPERT|SPECIAL')
+        centers={hit.text.strip().lower():hit.box[0]+hit.box[2]//2 for hit in labels}
+        special_visible=('special' in centers) if centers else None
+        current_diff=next((d for d,x in centers.items() if self.difficulty_selected(x)),None)
+        level=self._read_final_level()
+        try:
+            return final_song(title,difficulty=current_diff,level=level,special_visible=special_visible),False
+        except ValueError:
+            pass
+        if expected_id is not None:
+            matched=next((s for s in candidates if s['id']==expected_id),None)
+            if matched is not None:
+                expected_level=(matched.get('difficulties',{}).get(current_diff,{}).get('level')
+                                if current_diff else None)
+                if expected_level is None or level is None or level==expected_level:
+                    return matched,False
+            return None,False
+        probe=disambiguating_difficulty(candidates,current_diff)
+        if not probe or probe not in centers:
+            return None,False
+        self.quick_tap(centers[probe],self.difficulty_y)
+        self.snap()
+        if not self.is_final_page():
+            raise FlowError('最终确认页面已离开，停止读取旧页面歌曲')
+        if not self.difficulty_selected(centers[probe]):
+            return None,False
+        probe_title=self.text([110,538,454,41])
+        probe_level=self._read_final_level()
+        try:
+            resolved=final_song(probe_title,difficulty=probe,level=probe_level,special_visible=special_visible)
+        except ValueError:
+            return None,False
+        if resolved['id'] not in {s['id'] for s in candidates}:
+            return None,False
+        return resolved,True
+
     def read_final_song(self,expected_id=None,*,fresh=True):
         # The header appears before the title finishes its entrance animation.
         deadline=time.monotonic()+5
@@ -598,23 +643,29 @@ class OnlineLiveFlow(ChartLiveFlow):
             if not self.is_final_page():
                 raise FlowError('最终确认页面已离开，停止读取旧页面歌曲')
             title=self.text([110,538,454,41])
+            probed=False
             try:
                 song=final_song(title)
             except ValueError as exc:
-                previous=None
-                previous_stars=None
-                error=str(exc)
-            else:
-                stars=ready_star_row(self.image) if collect_stars else None
-                # An already confirmed song needs one fresh matching read;
-                # initial discovery and a different title still need stability.
-                if song['id']==expected_id or previous==song['id']:
-                    if previous==song['id'] and stars is not None and stars==previous_stars:
-                        self._final_star_pair=(self.image,song['id'],stars,
-                            getattr(self,'current_attempt',None),time.monotonic())
-                    return song
-                previous=song['id']
-                previous_stars=stars
+                resolved,probed=self._resolve_ambiguous_final_song(title,expected_id=expected_id)
+                if resolved is None:
+                    previous=None
+                    previous_stars=None
+                    error=str(exc)
+                    self.pause(.2)
+                    continue
+                song=resolved
+            stars=ready_star_row(self.image) if collect_stars else None
+            # An already confirmed song needs one fresh matching read;
+            # initial discovery and a different title still need stability
+            # (probed disambiguation already confirmed title + level on two frames).
+            if probed or song['id']==expected_id or previous==song['id']:
+                if previous==song['id'] and stars is not None and stars==previous_stars:
+                    self._final_star_pair=(self.image,song['id'],stars,
+                        getattr(self,'current_attempt',None),time.monotonic())
+                return song
+            previous=song['id']
+            previous_stars=stars
             self.pause(.2)
         raise FlowError(error)
 
@@ -847,19 +898,17 @@ class OnlineLiveFlow(ChartLiveFlow):
             return False
 
         def on_frame():
-            if self.hit_text([680,275,220,220],'GREAT|GOOD|BAD|MISS'):
-                if not state['confirmed']:
-                    self.save_frame(f'judgment_attempt{self.report["attempts"]}.png')
-                    row['judgment_text']=self.text([680,270,490,220])
-                    row['status']='result_confirmed'
-                    state['confirmed']=True
-                    self.count_result(row)
-                    self.room_active=False
-            if self.settings.mode=='coop' and self.reco('OL_CoopGroupResult'):
+            if not state['confirmed'] and self.hit_text([680,275,220,220],'GREAT|GOOD|BAD|MISS'):
+                self.save_frame(f'judgment_attempt{self.report["attempts"]}.png')
+                row['judgment_text']=self.text([680,270,490,220])
+                row['status']='result_confirmed'
+                state['confirmed']=True
+                self.count_result(row)
+                self.room_active=False
+            if self.settings.mode=='coop' and not state['group_saved'] and self.reco('OL_CoopGroupResult'):
                 state['group_seen']=True
-                if not state['group_saved']:
-                    self.save_frame(f'group_result_attempt{self.report["attempts"]}.png')
-                    state['group_saved']=True
+                self.save_frame(f'group_result_attempt{self.report["attempts"]}.png')
+                state['group_saved']=True
 
         def destinations():
             return bool(self.reco(self.home_node) or self.reco('LV_Menu') or self.reco('CU_HomeBand'))
@@ -876,7 +925,7 @@ class OnlineLiveFlow(ChartLiveFlow):
             handle_talk=self.dismiss_talk,
             on_frame=on_frame,
             can_finish=lambda: state['confirmed'],
-            allow_back_now=lambda: state['confirmed'] or state['group_seen'],
+            allow_back_now=lambda: (state['confirmed'] or state['group_seen']) and not self.ready_loading() and not destinations(),
             after_footer_click=after_footer_click,
             footer_roi=(940,600,290,105),
             unknown_dialog_grace_s=3.0,
