@@ -677,18 +677,11 @@ class OnlineLiveFlow(ChartLiveFlow):
         stars=ready_star_row(self.image)
         if stars is None:
             return None
-        title=self.text([110,538,454,41])
         try:
-            if final_song(title)['id']!=selection.song_id:
+            if final_song(self.text([110,538,454,41]))['id']!=selection.song_id:
                 return None
         except ValueError:
-            candidates=final_song_candidates(title)
-            if selection.song_id not in {s['id'] for s in candidates}:
-                return None
-            expected_level=selection.song.get('difficulties',{}).get(selection.difficulty,{}).get('level')
-            level=self._read_final_level()
-            if expected_level is not None and level is not None and level!=expected_level:
-                return None
+            return None
         labels=self.ocr([540,550,452,65],'EASY|NORMAL|HARD|EXPERT|SPECIAL')
         target=next((hit for hit in labels if hit.text.strip().lower()==selection.difficulty),None)
         if target is None or not self.difficulty_selected(target.box[0]+target.box[2]//2):
