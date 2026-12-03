@@ -110,6 +110,21 @@ def has_bright_dialog(frame):
     return bool(np.mean(np.all(frame[260:385,350:930]>220,axis=2))>.65)
 
 
+def needs_pre_stage_overlay_check(frame, elapsed, since_last_check, *,
+                                  initial_grace_s=1.5, periodic_interval_s=2.0):
+    """Gate pre-stage OCR so cold-start DirectML does not contend with Ready tap.
+
+    Centered bright disconnect/fatal dialogs still run immediately (throttled
+    to 0.5s). Normal non-dialog frames wait out the short ready-click window
+    and then run periodic exit/overlay checks while waiting for teammates.
+    """
+    if has_bright_dialog(frame):
+        return since_last_check >= .5
+    if elapsed < initial_grace_s:
+        return False
+    return since_last_check >= periodic_interval_s
+
+
 def has_live_pause_button(frame):
     """Detect the top-right live HUD pause icon (intact through holds/skills/fever)."""
     import numpy as np
@@ -253,25 +268,39 @@ def play(config_path):
             raise RuntimeError(report.get('observer_error','演出画面丢失'))
 
     try:
+        standby = bool(cfg.get('standby'))
         logging_mode = resolve_native_logging_mode(cfg.get('native_logging'))
         logging_info = configure_worker_native_logging(
             output, logging_mode, tasker_cls=Tasker, logging_level_cls=LoggingLevelEnum)
         report['backend'] = dict(logging_info)
-        raw = Path(cfg['chart']['path']).read_bytes()
-        if hashlib.sha256(raw).hexdigest() != cfg['chart']['sha256']:
-            raise ValueError('开演前谱面校验失败')
-        chart = json.loads(raw)
-        jitter, position = JITTER_PROFILES[cfg['jitter']]
-        avoid_full_combo = cfg.get('avoid_full_combo', False)
-        compile_started=time.perf_counter()
-        events = compile_chart(chart,seed=cfg['seed'],jitter_ms=jitter,position_jitter=position,
-                               avoid_full_combo=avoid_full_combo)
-        anchor_time, lane, color = first_anchor(chart, online=online)
-        report['startup_timings_ms']['chart_compile']=(time.perf_counter()-compile_started)*1000
-        report.update(seed=cfg['seed'],jitter_ms=jitter,position_jitter=position,
-                      avoid_full_combo=avoid_full_combo,
-                      chart=cfg['chart'],anchor=[anchor_time,lane,color],
-                      jitter_distribution='truncated_normal',jitter_sigma_divisor=3)
+
+        avoid_full_combo = False
+
+        def load_chart_job(job_cfg):
+            nonlocal avoid_full_combo
+            raw = Path(job_cfg['chart']['path']).read_bytes()
+            if hashlib.sha256(raw).hexdigest() != job_cfg['chart']['sha256']:
+                raise ValueError('开演前谱面校验失败')
+            loaded_chart = json.loads(raw)
+            jitter, position = JITTER_PROFILES[job_cfg['jitter']]
+            avoid_full_combo = job_cfg.get('avoid_full_combo', False)
+            compile_started = time.perf_counter()
+            compiled_events = compile_chart(
+                loaded_chart, seed=job_cfg['seed'], jitter_ms=jitter,
+                position_jitter=position, avoid_full_combo=avoid_full_combo)
+            loaded_anchor = first_anchor(loaded_chart, online=online)
+            report['startup_timings_ms']['chart_compile'] = (time.perf_counter() - compile_started) * 1000
+            report.update(
+                seed=job_cfg['seed'], jitter_ms=jitter, position_jitter=position,
+                avoid_full_combo=avoid_full_combo,
+                chart=job_cfg['chart'], anchor=list(loaded_anchor),
+                jitter_distribution='truncated_normal', jitter_sigma_divisor=3)
+            return loaded_chart, compiled_events, loaded_anchor
+
+        chart = events = None
+        anchor_time = lane = color = None
+        if not standby:
+            chart, events, (anchor_time, lane, color) = load_chart_job(cfg)
         options = playback_options(cfg['controller'])
         extras = options.config.get('extras') if isinstance(options.config, dict) else None
         enabled_extras = sorted(name for name, value in (extras or {}).items()
@@ -331,7 +360,7 @@ def play(config_path):
             raise RuntimeError('演出弹窗检查控制器初始化失败')
         popup_tasker=Tasker();popup_tasker.bind(resource,popup_controller)
         lock = FirstNoteLock(travel_scale=.245)
-        tracker = ChartPhaseTracker(chart)
+        tracker = ChartPhaseTracker(chart) if chart is not None else None
         clock = SlewedClock()
         stage_seen = origin = initial_health = None
         phase_guard = threading.Lock()
@@ -413,16 +442,43 @@ def play(config_path):
         report['recoveries'] = []
         recovery_times = []
 
-        # Total from entering play, including observer startup, before authorization.
-        report['startup_timings_ms']['ready_total']=(time.perf_counter()-startup_started)*1000
-        (output/'armed').write_text('ready')
+        expected_start_token = 'start'
+        if standby:
+            standby_started = time.perf_counter()
+            report['startup_timings_ms']['standby_ready'] = (standby_started - startup_started) * 1000
+            (output / 'standby_ready').write_text('ready', encoding='utf8')
+            standby_deadline = standby_started + 240
+            job_path = output / 'job.json'
+            while not job_path.exists():
+                stopped()
+                if time.perf_counter() > standby_deadline:
+                    raise RuntimeError('预热演奏进程等待谱面超时')
+                time.sleep(.02)
+            stopped()
+            report['startup_timings_ms']['standby_wait'] = (time.perf_counter() - standby_started) * 1000
+            job_cfg = json.loads(job_path.read_text(encoding='utf8'))
+            expected_start_token = str(job_cfg.get('attempt_id') or '').strip()
+            if not expected_start_token:
+                raise ValueError('预热谱面任务缺少有效授权令牌')
+            chart, events, (anchor_time, lane, color) = load_chart_job(job_cfg)
+            tracker = ChartPhaseTracker(chart)
+            report['startup_timings_ms']['ready_total'] = (time.perf_counter() - startup_started) * 1000
+            (output / 'armed').write_text(expected_start_token, encoding='utf8')
+        else:
+            # Total from entering play, including observer startup, before authorization.
+            report['startup_timings_ms']['ready_total']=(time.perf_counter()-startup_started)*1000
+            (output/'armed').write_text('ready')
         deadline = time.perf_counter()+60
         while not (output/'start').exists():
             stopped()
             if time.perf_counter()>deadline:
                 raise RuntimeError('等待开演确认超时')
-            time.sleep(.05)
+            time.sleep(.02)
         stopped()
+        if standby:
+            actual_token = (output / 'start').read_text(encoding='utf8').strip()
+            if actual_token != expected_start_token:
+                raise RuntimeError('开演授权令牌不匹配，停止触控')
         start = time.perf_counter()
         try:
             start_authorized_stage(controller,cfg.get('start_mode','click'))
@@ -430,7 +486,7 @@ def play(config_path):
             report['input_failed']=True
             raise
         # Account for songs with a long lead-in; chart time is independent of fall speed.
-        last_start_check=0.
+        last_start_check=start-.5
         while time.perf_counter()-start < (180 if online else max(40,anchor_time+30)):
             stopped()
             before = time.perf_counter()
@@ -446,7 +502,7 @@ def play(config_path):
                 if waiting_members:
                     continue
             if state is None:
-                if online and after-last_start_check>.5:
+                if online and needs_pre_stage_overlay_check(frame,after-start,after-last_start_check):
                     popup_frame=frame
                     last_start_check=after
                     check_overlay(popup_tasker)
@@ -581,7 +637,7 @@ def play(config_path):
                 while True:
                     stopped()
                     now = time.perf_counter()
-                    remaining = origin+cfg['chart']['duration']+clock.advance(now)-now
+                    remaining = origin+report['chart']['duration']+clock.advance(now)-now
                     if remaining <= 0:
                         break
                     time.sleep(min(remaining,.05))

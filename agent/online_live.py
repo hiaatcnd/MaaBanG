@@ -2,9 +2,13 @@
 from task_logging import log
 from dataclasses import asdict
 from concurrent.futures import Future, TimeoutError as FutureTimeout, CancelledError
+import json
+from pathlib import Path
 from threading import Event, Thread
 import re
+import secrets
 import subprocess
+import sys
 import time
 import numpy as np
 
@@ -12,8 +16,9 @@ from chart_live import ChartLiveFlow
 from chart_policy import COOP_ROOMS, COOP_ROOM_GROUPS, VERSUS_ROOMS, CURRENT_SONG
 from costume_unlock import FlowError, normalized
 from online_policy import RoomClock, RoomInterrupted, retry_delay, final_song, final_selection
-from online_errors import room_error as recognize_room_error
+from online_errors import has_modal_overlay, match_shared_ocr_node, room_error as recognize_room_error
 from notifications import dialog_box
+from playback_timer import resolve_native_logging_mode
 from song_catalog import resolve_song
 from chart_sync import stage_state
 from full_combo import ONLY_UNFC, ready_star_row
@@ -26,6 +31,7 @@ MATCHING_CANCEL_WAIT = 3.
 RECOVERY_CLICK_WAIT = 3.
 RECOVERY_CLICK_LIMIT = 3
 FINAL_STAR_REUSE_SECONDS = 1.
+READY_SUBMIT_REUSE_SECONDS = .5
 
 
 class OnlineFatal(FlowError):
@@ -49,6 +55,8 @@ class OnlineLiveFlow(ChartLiveFlow):
         self.home_node='OL_TeamHome' if options.mode=='team' else 'OL_RoomPage'
         self.difficulty_y=574 if options.mode=='team' else 594
         self.coop_song_submitted=False
+        self._ready_submit_frame=None
+        self._prewarmed_worker=None
 
     @property
     def chooses_song(self):
@@ -103,7 +111,103 @@ class OnlineLiveFlow(ChartLiveFlow):
         # An FC pair is evidence about this exact observation and room, not a
         # song-history cache. Capture attempts and every input end its lifetime.
         self._final_star_pair = None
+        self._ready_submit_frame = None
         super().invalidate_frame_recognition()
+
+    def _header_names(self):
+        if getattr(self, 'settings', None) is not None and self.chooses_song:
+            return (self.home_node, 'OL_CoopSongPage', 'OL_RandomSong')
+        return (self.home_node, 'OL_RandomSong')
+
+    def _match_header(self, target):
+        return match_shared_ocr_node(getattr(self, 'ctx', None), self.reco,
+                                     self._header_names(), target)
+
+    def _check_room_error(self, *, force=False):
+        if not force and not has_modal_overlay(getattr(self, 'image', None)):
+            return
+        error = self.room_error()
+        if error:
+            name, text = error
+            if name == 'OL_Fatal':
+                raise OnlineFatal('联网演出无法继续：' + text)
+            raise RoomInterrupted(text)
+
+    def mark_ready_submit_frame(self, selection):
+        if getattr(self, 'image', None) is not None:
+            self._ready_submit_frame = (self.image, selection, time.monotonic())
+        else:
+            self._ready_submit_frame = None
+
+    def prewarm_online_worker(self):
+        """Pre-start a standby chart_worker during matching/roulette wait."""
+        if getattr(self, '_prewarmed_worker', None) is not None:
+            return
+        controller = getattr(self, 'controller', None)
+        info = getattr(controller, 'info', None)
+        if not isinstance(info, dict) or info.get('type') != 'adb' or getattr(self, 'output', None) is None:
+            return
+        attempts = self.report.get('attempts', 0)
+        if attempts <= 0:
+            return
+        destination = self.output / f'attempt{attempts}_playback'
+        if destination.exists():
+            return
+        destination.mkdir(parents=True, exist_ok=True)
+        attempt_id = f'attempt-{attempts}-{secrets.token_hex(6)}'
+        config = {
+            'controller': info,
+            'start_mode': self.playback_start_mode(),
+            'native_logging': resolve_native_logging_mode(getattr(self.settings, 'native_logging', None)),
+            'standby': True,
+        }
+        (destination / 'config.json').write_text(json.dumps(config), encoding='utf8')
+        worker_log = (destination / 'worker.log').open('w', encoding='utf8')
+        try:
+            process = subprocess.Popen(
+                [sys.executable, '-X', 'utf8', str(Path(__file__).with_name('chart_worker.py')),
+                 str(destination / 'config.json')],
+                stdout=worker_log, stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
+        except Exception:
+            worker_log.close()
+            raise
+        self._prewarmed_worker = {
+            'destination': destination,
+            'process': process,
+            'log': worker_log,
+            'attempt_id': attempt_id,
+        }
+
+    def stop_prewarmed_worker(self):
+        worker = getattr(self, '_prewarmed_worker', None)
+        if worker is None:
+            return
+        self._prewarmed_worker = None
+        destination = worker['destination']
+        process = worker['process']
+        worker_log = worker['log']
+        try:
+            if process.poll() is None:
+                (destination / 'stop').write_text('stop', encoding='utf8')
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.terminate()
+                    process.wait(timeout=3)
+        finally:
+            worker_log.close()
+
+    def _take_prewarmed_worker(self, destination):
+        worker = getattr(self, '_prewarmed_worker', None)
+        if worker is None:
+            return None
+        if worker['destination'] != destination or worker['process'].poll() is not None:
+            self.stop_prewarmed_worker()
+            return None
+        self._prewarmed_worker = None
+        return worker
 
     def snap(self):
         image=super().snap()
@@ -123,6 +227,7 @@ class OnlineLiveFlow(ChartLiveFlow):
         try:
             super().snap()
             self.save_frame(name)
+            self.flush_saved_frames()
         except Exception as exc:
             self.current_attempt['error_frame_error']=str(exc)
 
@@ -135,15 +240,10 @@ class OnlineLiveFlow(ChartLiveFlow):
 
     def guard_room(self):
         self.check_foreground()
-        error=self.room_error()
-        if error:
-            name,text=error
-            if name=='OL_Fatal':
-                raise OnlineFatal('联网演出无法继续：'+text)
-            raise RoomInterrupted(text)
+        self._check_room_error()
         if self.reco('CU_HomeBand') or self.reco('LV_Menu'):
             raise RoomInterrupted('已返回主界面或演出菜单')
-        entry=bool(self.reco(self.home_node))
+        entry=bool(self._match_header(self.home_node))
         if entry and self.left_entry:
             raise RoomInterrupted('已返回联网演出入口')
         if not entry:
@@ -163,10 +263,20 @@ class OnlineLiveFlow(ChartLiveFlow):
 
     def foreground_package(self):
         info=self.controller.info
+        flags=getattr(subprocess,'CREATE_NO_WINDOW',0)
+        pattern=r'(?:topResumedActivity|mResumedActivity).*?\bu\d+\s+([^/\s]+)/'
+        # Filter on-device first so ADB only returns ~100 bytes instead of full dumpsys.
+        result=subprocess.run([info['adb_path'],'-s',info['adb_serial'],'shell',
+                               'dumpsys activity activities | grep -E "topResumedActivity|mResumedActivity"'],
+                              capture_output=True,timeout=3,encoding='utf-8',errors='replace',
+                              creationflags=flags)
+        match=re.search(pattern,result.stdout) if result.returncode==0 else None
+        if match:
+            return match[1]
         result=subprocess.run([info['adb_path'],'-s',info['adb_serial'],'shell','dumpsys','activity','activities'],
                               capture_output=True,timeout=3,encoding='utf-8',errors='replace',
-                              creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
-        match=re.search(r'(?:topResumedActivity|mResumedActivity).*?\bu\d+\s+([^/\s]+)/',result.stdout)
+                              creationflags=flags)
+        match=re.search(pattern,result.stdout)
         return match[1] if result.returncode==0 and match else None
 
     def resume_game(self):
@@ -346,7 +456,7 @@ class OnlineLiveFlow(ChartLiveFlow):
             button=self.hit_text([950,605,250,80],'^确定$')
             if not button or not self.pink(self.image[625:638,980:995]):
                 raise FlowError('联网选歌确认按钮不可用')
-        self.save_frame('coop_song_submission.png')
+            self.save_frame('coop_song_submission.png')
         self.tap_hit(button)
         self.coop_song_submitted=True
         self.current_attempt['submitted_song']=self.requested_song or None
@@ -360,6 +470,7 @@ class OnlineLiveFlow(ChartLiveFlow):
         return True
 
     def join_room(self):
+        self.stop_prewarmed_worker()
         self.navigate_menu()
         if not self.configure_menu_fire():
             return False
@@ -384,11 +495,20 @@ class OnlineLiveFlow(ChartLiveFlow):
         unknown_since=None
         song_loading_since=None
         loading_since=None
+        seen_random_song=False
+        waiting_frame_saved=False
+        loops=0
+        await_started=time.perf_counter()
         while True:
+            loops+=1
             self.snap()
             if self.is_final_page():
                 if self.requested_song and not self.coop_song_submitted:
                     raise FlowError('联网选曲已结束，未确认提交指定歌曲')
+                if self.current_attempt is not None:
+                    self.current_attempt.setdefault('prep_timings_ms',{}).update(
+                        await_final=(time.perf_counter()-await_started)*1000,
+                        await_final_loops=loops)
                 self.state('确认最终歌曲和难度')
                 return
             if self.settings.mode in ('coop','versus'):
@@ -402,15 +522,18 @@ class OnlineLiveFlow(ChartLiveFlow):
                         raise RoomInterrupted('加载遮挡页面超过8秒，无法确认开演信息，退出房间')
                 else:
                     loading_since=None
-            if self.settings.mode in ('coop','versus') and self.hit_text([450,300,400,100],'以[2-5]人开始演出'):
+            matching_phase = not self.coop_song_submitted and not seen_random_song
+            if matching_phase and self.settings.mode in ('coop','versus') and self.hit_text([450,300,400,100],'以[2-5]人开始演出'):
                 button=self.hit_text([650,415,250,90],'^开始$')
                 if button:
                     self.tap_hit(button)
                     unknown_since=None
+                    waiting_frame_saved=False
                     continue
-            if self.chooses_song and self.reco('OL_CoopSongPage'):
+            if self.chooses_song and not seen_random_song and self._match_header('OL_CoopSongPage'):
                 if self.submit_coop_song():
                     song_loading_since=None
+                    self.prewarm_online_worker()
                 else:
                     now=time.monotonic()
                     if song_loading_since is None:
@@ -420,25 +543,35 @@ class OnlineLiveFlow(ChartLiveFlow):
                     if now-song_loading_since>=UNCONFIRMED_PAGE_TIMEOUT:
                         raise RoomInterrupted('联网选曲页面8秒未加载出操作按钮，退出房间')
                 unknown_since=None
+                waiting_frame_saved=False
                 self.pause(.25)
                 continue
-            if self.settings.mode in ('coop','versus') and time.monotonic()-self.room_clock.entered>15:
+            if matching_phase and self.settings.mode in ('coop','versus') and time.monotonic()-self.room_clock.entered>15:
                 start=self.hit_text([920,610,275,70],'^立即开始$|^立刻开始$')
                 if start and self.pink(self.image[625:638,960:980]):
                     self.tap_hit(start)
                     unknown_since=None
+                    waiting_frame_saved=False
                     continue
-            if self.reco('OL_RandomSong'):
+            if self._match_header('OL_RandomSong'):
+                seen_random_song=True
+                self.prewarm_online_worker()
                 self.state('随机选曲')
                 unknown_since=None
-            elif self.reco('OL_Matching') or self.reco(self.home_node):
+                waiting_frame_saved=False
+            elif (not seen_random_song and self.reco('OL_Matching')) or self._match_header(self.home_node):
                 unknown_since=None
+                waiting_frame_saved=False
             else:
+                if self.room_active:
+                    self._check_room_error(force=True)
                 now=time.monotonic()
                 if unknown_since is None:
                     unknown_since=now
                 if self.settings.mode in ('coop','versus'):
-                    self.save_frame('coop_waiting.png')
+                    if not waiting_frame_saved:
+                        self.save_frame('coop_waiting.png')
+                        waiting_frame_saved=True
                     if now-unknown_since>=UNCONFIRMED_PAGE_TIMEOUT:
                         raise RoomInterrupted('联网房间页面8秒无法识别，退出房间')
                 elif now-unknown_since>30:
@@ -630,6 +763,8 @@ class OnlineLiveFlow(ChartLiveFlow):
         # play_chart has verified song/difficulty/cost and authorized the worker.
         # This is a new wait phase, not evidence that the song has started.
         self.check_stop()
+        reuse=getattr(self,'_ready_submit_frame',None)
+        self._ready_submit_frame=None
         clock=getattr(self,'room_clock',None)
         if clock is not None:
             clock.begin_ready_wait(time.monotonic())
@@ -637,7 +772,15 @@ class OnlineLiveFlow(ChartLiveFlow):
                     and 'ready_wait_started_seconds' not in self.current_attempt):
                 self.current_attempt['ready_wait_started_seconds']=clock.ready_at-clock.entered
                 log('[联网演出] 开演前核验完成，开始独立等待队友准备（最多3分钟）')
-        self.snap()
+        reused=False
+        if reuse is not None:
+            frame,verified_selection,verified_at=reuse
+            age=time.monotonic()-verified_at
+            if (frame is getattr(self,'image',None) and verified_selection==selection
+                    and 0<=age<=READY_SUBMIT_REUSE_SECONDS):
+                reused=True
+        if not reused:
+            self.snap()
         final=self.reco('OL_FinalConfirm')
         if not final:
             # play_chart has already reverified identity/difficulty/cost and
@@ -819,6 +962,7 @@ class OnlineLiveFlow(ChartLiveFlow):
         return (x,y,w,h)
 
     def recover_room(self):
+        self.stop_prewarmed_worker()
         self.room_active=False
         self.selection=None
         self.room_clock=None
@@ -1006,49 +1150,60 @@ class OnlineLiveFlow(ChartLiveFlow):
         self.report['cached_charts']=0
         self.prepare_settings()
         failures=0
-        while self.settings.max_rounds is None or self.report['completed_rounds']<self.settings.max_rounds:
-            if not self.join_room():
-                self.home()
-                return
-            try:
-                self.await_final()
-                selection=self.read_final_selection(fresh=False)
-                song={**asdict(selection),'requested_difficulty':self.settings.difficulties[0],
-                      'fire':self.settings.fire}
-                self.current_attempt['songs'].append(song)
-                self.save_frame(f'final_attempt{self.report["attempts"]}.png')
-                started=time.monotonic()
-                metadata=self.prepare_final_chart(selection)
-                song['chart']={**metadata,'prepare_seconds':time.monotonic()-started}
-                self.play_chart(1,selection,metadata,self.settings.fire,song)
-                self.settle_online(song)
-                self.current_attempt['status']='finished'
-                self.count_result(song)
-                log(f'[联网演出] 结果已确认，累计完成 {self.report["completed_rounds"]} 轮')
-                failures=0
-                self.room_active=False
-                self.home()
-                self.current_attempt=None
-            except RoomInterrupted as exc:
-                self.room_active=False
-                self.current_attempt.update(status='interrupted',reason=str(exc),
-                    room_elapsed_seconds=time.monotonic()-self.room_clock.entered if self.room_clock else None)
-                self.save_error_frame(f'interrupted_attempt{self.report["attempts"]}.png')
-                failures+=1
-                delay=retry_delay(failures)
-                self.report['retries'].append({'attempt':self.report['attempts'],'reason':str(exc),'delay':delay})
-                log(f'[联网演出] 房间中断：{exc}；第 {failures} 次重试，退出后等待 {delay} 秒', level='warn')
-                self.recover_room()
-                self.pause(delay)
-            except (FlowError,ValueError) as exc:
-                self.current_attempt.update(status='failed',reason=str(exc))
-                # A failed final confirmation must not leave a timed room to auto-start.
-                self.save_error_frame(f'failed_attempt{self.report["attempts"]}.png')
-                if self.room_active and not self.ctx.tasker.stopping and not isinstance(exc,OnlineFatal):
-                    try:
-                        self.recover_room()
-                    except Exception as recovery_error:
-                        self.current_attempt['recovery_error']=str(recovery_error)
-                raise
-        self.report['status']='max_rounds_reached'
-        self.state('完成')
+        try:
+            while self.settings.max_rounds is None or self.report['completed_rounds']<self.settings.max_rounds:
+                if not self.join_room():
+                    self.home()
+                    return
+                try:
+                    self.await_final()
+                    selection_started=time.perf_counter()
+                    selection=self.read_final_selection(fresh=False)
+                    selection_ms=(time.perf_counter()-selection_started)*1000
+                    song={**asdict(selection),'requested_difficulty':self.settings.difficulties[0],
+                          'fire':self.settings.fire,
+                          'prep_timings_ms':{'read_final_selection':selection_ms}}
+                    self.current_attempt['songs'].append(song)
+                    self.save_frame(f'final_attempt{self.report["attempts"]}.png')
+                    started=time.monotonic()
+                    metadata=self.prepare_final_chart(selection)
+                    prepare_seconds=time.monotonic()-started
+                    song['chart']={**metadata,'prepare_seconds':prepare_seconds}
+                    song['prep_timings_ms']['prepare_final_chart']=prepare_seconds*1000
+                    self.play_chart(1,selection,metadata,self.settings.fire,song)
+                    self.settle_online(song)
+                    self.current_attempt['status']='finished'
+                    self.count_result(song)
+                    log(f'[联网演出] 结果已确认，累计完成 {self.report["completed_rounds"]} 轮')
+                    failures=0
+                    self.room_active=False
+                    self.home()
+                    self.current_attempt=None
+                except RoomInterrupted as exc:
+                    self.stop_prewarmed_worker()
+                    self.room_active=False
+                    self.current_attempt.update(status='interrupted',reason=str(exc),
+                        room_elapsed_seconds=time.monotonic()-self.room_clock.entered if self.room_clock else None)
+                    self.save_error_frame(f'interrupted_attempt{self.report["attempts"]}.png')
+                    failures+=1
+                    delay=retry_delay(failures)
+                    self.report['retries'].append({'attempt':self.report['attempts'],'reason':str(exc),'delay':delay})
+                    log(f'[联网演出] 房间中断：{exc}；第 {failures} 次重试，退出后等待 {delay} 秒', level='warn')
+                    self.recover_room()
+                    self.pause(delay)
+                except (FlowError,ValueError) as exc:
+                    self.stop_prewarmed_worker()
+                    self.current_attempt.update(status='failed',reason=str(exc))
+                    # A failed final confirmation must not leave a timed room to auto-start.
+                    self.save_error_frame(f'failed_attempt{self.report["attempts"]}.png')
+                    if self.room_active and not self.ctx.tasker.stopping and not isinstance(exc,OnlineFatal):
+                        try:
+                            self.recover_room()
+                        except Exception as recovery_error:
+                            self.current_attempt['recovery_error']=str(recovery_error)
+                    raise
+            self.report['status']='max_rounds_reached'
+            self.state('完成')
+        finally:
+            self.stop_prewarmed_worker()
+            self.flush_saved_frames()
