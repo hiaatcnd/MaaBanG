@@ -1,0 +1,244 @@
+--- a/MFAAvalonia/Extensions/MaaFW/AgentHelper.cs
++++ b/MFAAvalonia/Extensions/MaaFW/AgentHelper.cs
+@@ -335,19 +335,34 @@ public static class AgentHelper
+                         Avalonia.Media.Brushes.Orange, changeColor: false);
+                     await Task.Delay(1000 * retryCount, token);
+ 
+-                    if (ctx.Process != null && !ctx.Process.HasExited)
++                    if (ctx.Process != null)
+                     {
++                        var retryProcess = ctx.Process;
++                        ctx.Process = null;
+                         try
+                         {
+-                            ctx.Process.Kill(true);
+-                            ctx.Process.WaitForExit(3000);
++                            if (!retryProcess.HasExited)
++                            {
++                                retryProcess.Kill(true);
++                                retryProcess.WaitForExit(3000);
++                            }
+                         }
++                        catch (InvalidOperationException) { }
+                         catch (Exception killEx)
+                         {
+                             LoggerHelper.Warning($"结束 Agent 进程失败：{killEx.Message}");
+                         }
+-                        ctx.Process.Dispose();
+-                        ctx.Process = null;
++
++                        // Leave disposal to MaaAgentClient.LinkStart when it owns the Process;
++                        // disposing it early makes LinkStart's HasExited check throw.
++                        if (ctx.Client == null)
++                        {
++                            try { retryProcess.Dispose(); }
++                            catch (Exception disposeEx)
++                            {
++                                LoggerHelper.Warning($"释放 Agent 进程对象失败：{disposeEx.Message}");
++                            }
++                        }
+                     }
+                 }
+ 
+@@ -775,71 +790,84 @@ public static class AgentHelper
+         }
+ 
+         // 步骤 2: 终止进程
+-        if (agentProcess != null)
++        try
+         {
+-            LoggerHelper.Info("正在终止 Agent 进程。");
+-            try
++            if (agentProcess != null)
+             {
+-                var hasExited = true;
+-                try { hasExited = agentProcess.HasExited; }
+-                catch (InvalidOperationException) { }
+-                catch (Exception ex)
++                LoggerHelper.Info("正在终止 Agent 进程。");
++                try
+                 {
+-                    LoggerHelper.Warning($"检查 Agent 进程是否退出失败：{ex.Message}");
+-                    hasExited = false;
+-                }
++                    var hasExited = true;
++                    try { hasExited = agentProcess.HasExited; }
++                    catch (InvalidOperationException) { }
++                    catch (Exception ex)
++                    {
++                        LoggerHelper.Warning($"检查 Agent 进程是否退出失败：{ex.Message}");
++                        hasExited = false;
++                    }
+ 
+-                if (!hasExited)
+-                {
+-                    try
++                    if (!hasExited)
+                     {
+-                        LoggerHelper.Info($"正在结束 Agent 进程：{agentProcess.ProcessName}");
+-                        agentProcess.Kill(true);
+-                        processExited = agentProcess.WaitForExit(5000);
+-                        if (processExited)
+-                            LoggerHelper.Info("Agent 进程已成功结束。");
+-                        else
+-                            LoggerHelper.Error("结束 Agent 进程超时：等待 5 秒后进程仍未退出。");
++                        try
++                        {
++                            LoggerHelper.Info($"正在结束 Agent 进程：{agentProcess.ProcessName}");
++                            agentProcess.Kill(true);
++                            processExited = agentProcess.WaitForExit(5000);
++                            if (processExited)
++                                LoggerHelper.Info("Agent 进程已成功结束。");
++                            else
++                                LoggerHelper.Error("结束 Agent 进程超时：等待 5 秒后进程仍未退出。");
++                        }
++                        catch (Exception ex)
++                        {
++                            LoggerHelper.Warning($"结束 Agent 进程失败：{ex.Message}");
++                            processExited = false;
++                        }
+                     }
+-                    catch (Exception ex)
++                    else
+                     {
+-                        LoggerHelper.Warning($"结束 Agent 进程失败：{ex.Message}");
+-                        processExited = false;
++                        LoggerHelper.Info("Agent 进程已提前退出。");
+                     }
+                 }
+-                else
++                catch (Exception e)
+                 {
+-                    LoggerHelper.Info("Agent 进程已提前退出。");
++                    LoggerHelper.Error($"处理 Agent 进程时发生错误：{e.Message}");
++                    processExited = false;
+                 }
+-            }
+-            catch (Exception e)
+-            {
+-                LoggerHelper.Error($"处理 Agent 进程时发生错误：{e.Message}");
+-                processExited = false;
+-            }
+-            finally
+-            {
+-                DisposeJob(ctx);
+-                if (!processExited)
++                finally
+                 {
+-                    try
+-                    {
+-                        // Closing the Windows job object may terminate the process tree. Verify
+-                        // once more before reporting the update environment as safe.
+-                        processExited = agentProcess.WaitForExit(1000);
+-                    }
+-                    catch (Exception ex)
++                    DisposeJob(ctx);
++                    if (!processExited)
+                     {
+-                        LoggerHelper.Warning($"再次确认 Agent 进程退出状态失败：{ex.Message}");
++                        try
++                        {
++                            // Closing the Windows job object may terminate the process tree. Verify
++                            // once more before reporting the update environment as safe.
++                            processExited = agentProcess.WaitForExit(1000);
++                        }
++                        catch (Exception ex)
++                        {
++                            LoggerHelper.Warning($"再次确认 Agent 进程退出状态失败：{ex.Message}");
++                        }
+                     }
+                 }
+-                try { agentProcess.Dispose(); }
+-                catch (Exception e) { LoggerHelper.Warning($"释放 Agent 进程对象失败：{e.Message}"); }
++            }
++            else
++            {
++                DisposeJob(ctx);
+             }
+         }
+-        else
++        finally
+         {
+-            DisposeJob(ctx);
++            // Dispose AgentClient before disposing agentProcess: MaaAgentClient holds the same
++            // Process reference and reads HasExited during Dispose(). Disposing agentProcess first
++            // throws InvalidOperationException inside MaaTasker.Dispose() and skips Controller/Resource cleanup.
++            DisposeAgentClient(agentClient);
++            if (agentProcess != null)
++            {
++                try { agentProcess.Dispose(); }
++                catch (Exception e) { LoggerHelper.Warning($"释放 Agent 进程对象失败：{e.Message}"); }
++            }
+         }
+ 
+         if (platformSession != null)
+@@ -950,6 +978,19 @@ public static class AgentHelper
+ 
+     private static void DisposeMaaTasker(MaaTasker maaTasker)
+     {
++        MaaController? controller = null;
++        MaaResource? resource = null;
++        var disposeOptions = DisposeOptions.None;
++        try { disposeOptions = maaTasker.DisposeOptions; }
++        catch (ObjectDisposedException) { }
++        catch (Exception) { }
++        try { controller = maaTasker.Controller; }
++        catch (ObjectDisposedException) { }
++        catch (Exception) { }
++        try { resource = maaTasker.Resource; }
++        catch (ObjectDisposedException) { }
++        catch (Exception) { }
++
+         if (maaTasker.IsRunning && !maaTasker.IsStopping)
+         {
+             LoggerHelper.Info("释放前正在停止 MaaTasker。");
+@@ -970,6 +1011,49 @@ public static class AgentHelper
+         }
+         catch (ObjectDisposedException) { LoggerHelper.Info("MaaTasker 已提前释放。"); }
+         catch (Exception e) { LoggerHelper.Warning($"释放 MaaTasker 失败：{e.Message}"); }
++        finally
++        {
++            // Fallback cleanup: guarantee Controller/Resource handles (and OCR/ORT sessions)
++            // are released even if a Releasing subscriber throws inside maaTasker.Dispose().
++            if (disposeOptions.HasFlag(DisposeOptions.Controller))
++                TryDisposeOwnedHandle(controller, "MaaController");
++            if (disposeOptions.HasFlag(DisposeOptions.Resource))
++                TryDisposeOwnedHandle(resource, "MaaResource");
++        }
++    }
++
++    private static void DisposeAgentClient(MaaAgentClient? agentClient)
++    {
++        if (agentClient == null)
++            return;
++
++        try
++        {
++            agentClient.Dispose();
++        }
++        catch (ObjectDisposedException) { }
++        catch (Exception ex)
++        {
++            LoggerHelper.Warning($"释放 AgentClient 失败：{ex.Message}");
++        }
++    }
++
++    private static void TryDisposeOwnedHandle(IDisposable? handle, string name)
++    {
++        if (handle == null
++            || ReferenceEquals(handle, MaaController.Null)
++            || ReferenceEquals(handle, MaaResource.Null))
++            return;
++
++        try
++        {
++            handle.Dispose();
++        }
++        catch (ObjectDisposedException) { }
++        catch (Exception ex)
++        {
++            LoggerHelper.Warning($"释放 {name} 失败：{ex.Message}");
++        }
+     }
+ 
+     #endregion
