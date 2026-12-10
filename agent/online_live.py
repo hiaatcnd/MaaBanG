@@ -383,21 +383,38 @@ class OnlineLiveFlow(ChartLiveFlow):
             self.wait('OL_RoomPage')
         else:
             raise FlowError('未能选择指定协力房间')
-        required=normalized(self.text([550,385,190,70]))
-        if required=='无':
-            minimum=0
-        elif required.isdigit():
-            minimum=int(required)
-        else:
-            raise FlowError('无法确认协力房间所需综合能力：'+required)
-        power_text=normalized(self.text([195,145,135,40]))
-        if not power_text.isdigit():
-            raise FlowError('无法确认当前综合能力：'+power_text)
-        power=int(power_text)
+        minimum,power=self._read_coop_room_powers()
         if power<minimum:
             raise FlowError(f'{COOP_ROOMS[current]}需要综合能力{minimum}，当前{power}')
         self.report['coop_room_verified']={'type':current,'group':group,'power':power,'minimum':minimum}
         self.save_frame('coop_room_selected.png')
+
+    def _read_coop_room_powers(self,timeout=4):
+        """Read required and current band power on the room page, retrying brief UI settle."""
+        deadline=time.monotonic()+timeout
+        required=''
+        power_text=''
+        minimum=None
+        while True:
+            required=normalized(self.text([550,385,190,70]))
+            if required=='无':
+                minimum=0
+            elif required.isdigit():
+                minimum=int(required)
+            else:
+                minimum=None
+            if minimum is not None:
+                power_text=normalized(self.text([195,145,135,40]))
+                if power_text.isdigit():
+                    return minimum,int(power_text)
+            if time.monotonic()>=deadline:
+                if minimum is None:
+                    raise FlowError('无法确认协力房间所需综合能力：'+required)
+                raise FlowError('无法确认当前综合能力：'+power_text)
+            self.pause(.25)
+            self.snap()
+            if not self.reco('OL_RoomPage'):
+                raise FlowError('协力房间页面已离开，无法确认综合能力')
 
     def selected_versus_room(self):
         title=normalized(self.text([510,210,290,110]))
@@ -677,15 +694,28 @@ class OnlineLiveFlow(ChartLiveFlow):
         stars=ready_star_row(self.image)
         if stars is None:
             return None
+        title=self.text([110,538,454,41])
+        labels=None
         try:
-            if final_song(self.text([110,538,454,41]))['id']!=selection.song_id:
-                return None
+            song=final_song(title)
         except ValueError:
+            labels=self.ocr([540,550,452,65],'EASY|NORMAL|HARD|EXPERT|SPECIAL')
+            target=next((hit for hit in labels if hit.text.strip().lower()==selection.difficulty),None)
+            if target is None or not self.difficulty_selected(target.box[0]+target.box[2]//2):
+                return None
+            special_visible=any(hit.text.strip().lower()=='special' for hit in labels)
+            level=self._read_final_level()
+            try:
+                song=final_song(title,difficulty=selection.difficulty,level=level,special_visible=special_visible)
+            except ValueError:
+                return None
+        if song['id']!=selection.song_id:
             return None
-        labels=self.ocr([540,550,452,65],'EASY|NORMAL|HARD|EXPERT|SPECIAL')
-        target=next((hit for hit in labels if hit.text.strip().lower()==selection.difficulty),None)
-        if target is None or not self.difficulty_selected(target.box[0]+target.box[2]//2):
-            return None
+        if labels is None:
+            labels=self.ocr([540,550,452,65],'EASY|NORMAL|HARD|EXPERT|SPECIAL')
+            target=next((hit for hit in labels if hit.text.strip().lower()==selection.difficulty),None)
+            if target is None or not self.difficulty_selected(target.box[0]+target.box[2]//2):
+                return None
         return stars
 
     def read_full_combo_state(self,selection,*,fresh=True):
@@ -1085,16 +1115,24 @@ class OnlineLiveFlow(ChartLiveFlow):
                             y+h-115 <= hit.box[1] and hit.box[1]+hit.box[3] <= y+h-10]
                     cancel=[hit for hit in footer if hit.text.strip()=='取消']
                     retry=[hit for hit in footer if hit.text.strip()=='重试']
+                    interrupt=[hit for hit in footer if hit.text.strip()=='中断']
+                    resume=[hit for hit in footer if hit.text.strip()=='继续']
                     button=None
                     if (len(cancel)==len(retry)==1 and len(footer)==2 and
                             cancel[0].box[0]+cancel[0].box[2] < retry[0].box[0]):
                         button=cancel[0]
+                    elif (len(interrupt)==len(resume)==1 and len(footer)==2 and
+                            interrupt[0].box[0]+interrupt[0].box[2] < resume[0].box[0]):
+                        button=interrupt[0]
                     elif len(footer)==1 and footer[0].text.strip() in (
                             '中断','确定','确认','关闭','OK','返回标题'):
                         button=footer[0]
                     if button is not None:
                         if connection_clicks>=3:
                             raise FlowError('连接错误弹窗操作后未消失，保留现场')
+                        reason=('已确认连接错误弹窗按钮，执行退出恢复' if connection_clicks==0 else
+                                f'等待后连接错误弹窗仍存在，第 {connection_clicks}/2 次补点')
+                        log(f'[联网演出] 关闭连接错误弹窗（{button.text.strip()}）：{reason}',level='warn')
                         self.tap_hit(button)
                         connection_clicks+=1
                         continue

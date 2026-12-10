@@ -312,6 +312,32 @@ class OnlineFullComboReuseTests(unittest.TestCase):
         self.assertEqual(flow.snap.call_count, 2)
         flow.pause.assert_called_once_with(.12)
 
+    def test_duplicate_title_fc_sample_disambiguates_by_current_difficulty_and_level(self):
+        # 410 閃光 (EXPERT Lv.26) vs 467 閃光 (EXPERT Lv.27), both EASY Lv.8.
+        flow = self.flow()
+        selection = ChartSelection('410', 'expert')
+        flow.selection = selection
+        flow.text = Mock(side_effect=lambda roi: '閃光' if roi == [110, 538, 454, 41] else 'Lv.26')
+        self.assertEqual(flow.read_full_combo_state(selection, fresh=False), 'full_combo')
+        self.assertEqual(flow.snap.call_count, 1)
+        flow.controller.post_click.assert_not_called()
+
+        # Wrong sibling level (Lv.27 -> 467) must be rejected.
+        flow = self.flow()
+        flow.selection = selection
+        flow.text = Mock(side_effect=lambda roi: '閃光' if roi == [110, 538, 454, 41] else 'Lv.27')
+        self.assertEqual(flow.read_full_combo_state(selection, fresh=False), 'unknown')
+        flow.controller.post_click.assert_not_called()
+
+        # Same-level ambiguity on EASY (both Lv.8) must still stay unknown without clicking.
+        flow = self.flow()
+        easy_sel = ChartSelection('410', 'easy')
+        flow.selection = easy_sel
+        flow.ocr = Mock(return_value=[SimpleNamespace(text='EASY', box=[580, 570, 50, 30])])
+        flow.text = Mock(side_effect=lambda roi: '閃光' if roi == [110, 538, 454, 41] else 'Lv.8')
+        self.assertEqual(flow.read_full_combo_state(easy_sel, fresh=False), 'unknown')
+        flow.controller.post_click.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -108,6 +108,16 @@ class DailyFlowTests(unittest.TestCase):
                 flow.image=frame
                 checks.extend([bool(flow.reco('DY_FiveStarReveal')),
                                not bool(flow.reco('DY_MemberReveal'))])
+                # Changing the card background behind the 5 stars (e.g., dark hair or white glow)
+                # must still match via green_mask foreground stars.
+                tpl=np.asarray(Image.open(root/'assets/resource/image/daily/FiveStarReveal.png').convert('RGB'))
+                star_fg=~((tpl[:,:,0]==0)&(tpl[:,:,1]==255)&(tpl[:,:,2]==0))
+                for bg in ((15,15,20),(245,245,245),(180,30,180)):
+                    recolored=np.full_like(frame,bg,dtype=np.uint8)
+                    patch=recolored[470:470+tpl.shape[0],765:765+tpl.shape[1]]
+                    patch[star_fg]=frame[470:470+tpl.shape[0],765:765+tpl.shape[1]][star_fg]
+                    flow.image=recolored
+                    checks.append(bool(flow.reco('DY_FiveStarReveal')))
                 for name in ('coop/ready.png','coop/group_result.png','notifications/costume.png'):
                     flow.image=read(name)
                     checks.append(not bool(flow.reco('DY_FiveStarReveal')))
@@ -115,7 +125,7 @@ class DailyFlowTests(unittest.TestCase):
         resource.register_custom_action('CheckFiveStar',Check())
         self.assertTrue(tasker.post_task('CheckFiveStar',{'CheckFiveStar':{
             'action':'Custom','custom_action':'CheckFiveStar'}}).wait().succeeded)
-        self.assertEqual(checks,[True]*5)
+        self.assertEqual(checks,[True]*8)
 
     def test_free_recruit_scroll_avoids_fixed_promotion(self):
         f=self.flow();f.click=Mock();f.snap=Mock()
