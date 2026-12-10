@@ -1,24 +1,21 @@
-## MaaBanG v0.7.19
+## MaaBanG v0.7.20
 
-修复协力演出结算跳过演出后对话及识别延迟期间误发返回键触发退出游戏确认的高频故障（#69），修复 MFAAvalonia 释放 Agent 进程顺序导致的 `MaaResource` 泄露崩溃（#68），并完善代打演出前置配置说明与 CI 打包产物保留策略（#67、#69）。
+修复近期日常与协力演出运行中出现的 5 项典型故障（#71）：协力房间综合能力瞬态 OCR 漏检、5★ 全屏新卡展示页跨背景识别失败、演出中断线「中断 / 继续」弹窗未处理、同名曲 FC 复核未消歧，以及「KiraKira PASS已到期」弹窗误触发客户端更新拦截。
 
-### 结算返回键防误触修复（#69）
+### 协力与联网演出修复（#71）
 
-- **弹窗与演出后对话步进重置**：`SettlementNavigator` 在 `handle_modals()` 命中后重置步进为安全点击，避免关掉结算弹窗后下一帧直接发送 `ANDROID_KEYCODE_BACK`；`talk_handler()` 命中演出后对话（`LV_TalkMenu → LV_TalkSkip → LV_TalkSkipConfirm`）后重置步进并停用本轮剩余结算的 `BACK` 按键，彻底避免跳过对话返回主页的非纯黑淡入过渡帧误触「要关闭游戏吗？」。
-- **对话后停滞安全兜底**：在对话后停用 `BACK` 期间，若连续安全像素点击画面无变化，自动回退底部安全按钮 OCR 识别（保留限次重试保护），避免异常页面卡死。
-- **发 `BACK` 前过期帧实时复核**：当单轮识别耗时达到 `0.35s` 以上时，发送 `BACK` 前重新采一帧复核；若最新画面已变黑、弹出对话框、到达主页/目标页或发生大幅场景切换，则中止本次 `BACK` 并回主循环按新帧处理。
+- **选择房间综合能力重拍重试**：`OnlineLiveFlow._read_coop_room_powers()` 在刚进入「选择房间」或切换「普通 / 特别」标签导致综合能力数字尚未稳定时，在确认仍处于 `OL_RoomPage` 且响应停止请求的前提下最多等待 4 秒、每 `0.25s` 重拍复读，消除偶发 `无法确认当前综合能力：` 中断。
+- **演出断线「中断 / 继续」弹窗恢复**：`OnlineLiveFlow.recover_room()` 识别到连接错误弹窗外框时，新增对左「中断」+ 右「继续」双按钮的严格校验，点击左侧「中断」退出恢复（绝不点「继续」），保留最多 3 次补点上限与原因日志，避免弹窗残留连带阻塞后续日常任务。
+- **同名曲 ONLY_UNFC 复核消歧**：`OnlineLiveFlow._full_combo_sample()` 在 `final_song(title)` 遇到同名曲（如 `410 閃光` Lv.26 与 `467 閃光` Lv.27）时，结合同一帧已选中的目标难度、`special` 可见性及当前等级再次消歧；若当前帧仍无法唯一确认或曲目不符，依然拒绝放行全连且不发点击。
 
-### 长期运行内存与资源泄露修复（#68）
+### 免费招募与开始唤醒修复（#71）
 
-- **修复 Agent 与 `MaaTasker` 释放顺序**：新增 `tools/patches/mfaa-agent-dispose-leak.patch`，在 `AgentHelper.KillSingleAgent` 中先释放 `MaaAgentClient` 再释放底层 `Process`，并在 `DisposeMaaTasker` 的 `finally` 中兜底幂等释放 `Controller` 与 `Resource`，消除重连时的 `释放 MaaTasker 失败：No process is associated with this object.` 警告与 `MaaResource` / ONNX Runtime (DirectML) Session 泄露，解决连续多日运行后触发 `0xc0000409` 崩溃的问题。
-
-### 文档与工程维护（#67、#69）
-
-- **代打演出前置配置提示**：在 `README.md` 的功能一览、快速开始及各代打演出章节显著强调首次使用前需按「代打推荐设定」运行「演出预先设置」。
-- **CI 打包产物优化**：`.github/workflows/install.yml` 改为仅在 `v*` 标签发版或手动触发时上传 `windows-package` 产物并将保留时间设为 1 天，避免临时 Artifacts 长期累积。
+- **5★ 全屏新卡展示页跨背景模板**：重制 `assets/resource/image/daily/FiveStarReveal.png` 为纯 5 颗金星前景模板并在 `DY_FiveStarReveal` 启用 `green_mask: true`，消除不同卡面背景色导致的模板匹配暴跌问题，避免免费招募抽到 5★ 新卡时卡在展示页超时并阻塞后续领取礼物与任务奖励。
+- **KiraKira PASS 到期弹窗安全取消**：细化 `agent/data/wakeup_rules.json` 中客户端更新拦截正则，排除游戏内商店（星石/道具/兑换/贴纸/徽章/服装/乐器商店）并保留对外部应用商店/应用市场更新的拦截；新增 `关闭月卡到期提示` 弹窗规则，严格点击「取消」而不跳转星石商店。
 
 ### 验证范围
 
-- **单元测试与 CI**：PR #67、#68、#69 均通过 GitHub Actions `check / resource` 与 `package / windows` 全量测试、打包、UI、升级与任务迁移验证；新增 `test_agent_dispose_patch.py` 并在 `test_settlement_navigator.py` 补充 5 组结算竞态与回退回归测试（16/16 通过）。
+- **单元测试与 CI**：PR #71 已通过 GitHub Actions `check / resource`（`maa-tools check`、全量单元测试、JSON Schema 校验）与 `package / windows` 完整打包、UI、升级及任务迁移验证；本地全量运行 `unittest` 共 1,382 项（1,381 通过，0 失败，1 跳过——缺少私人等待/演出截图）。
+- **离线故障截图回放**：使用本地 4 张实录故障截图完成回放验证（综合能力重拍读取、5★ 深色背景匹配分 `0.9984` / 152 张 1280×720 负例最高 `0.3303`、断线弹窗点击「中断」、KiraKira PASS 弹窗点击「取消」）；本次未做实机联机运行。
 
 完整解压后运行根目录 MaaBanG.exe，也可使用整包更新。更新后重新启动 MaaBanG。
