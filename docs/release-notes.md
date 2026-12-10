@@ -1,38 +1,24 @@
-## MaaBanG v0.7.18
+## MaaBanG v0.7.19
 
-大幅优化协力／联网演出准备阶段响应耗时（#64），并系统修复 v0.7.14～v0.7.17 生产日志中发现的任务奖励、同名技能升级、选曲识别、首键锁定、结算与唤醒等 13 项问题（#65）。
+修复协力演出结算跳过演出后对话及识别延迟期间误发返回键触发退出游戏确认的高频故障（#69），修复 MFAAvalonia 释放 Agent 进程顺序导致的 `MaaResource` 泄露崩溃（#68），并完善代打演出前置配置说明与 CI 打包产物保留策略（#67、#69）。
 
-### 联机演出准备阶段性能优化（#64）
+### 结算返回键防误触修复（#69）
 
-- **弹窗预检门控与同 ROI OCR 合并**：在 `online_errors.py` 中新增 `has_modal_overlay()` 与 `match_shared_ocr_node()`，`guard_room()` 仅在存在弹窗/异常暗屏时触发 `OL_Fatal / OL_Disconnected` OCR，并合并左上角标题栏重复 OCR，同时在未知页面保留强制兜底检查；匹配结束后裁剪仅属于匹配期的 OCR 轮询。
-- **异步存图与零冗余截图**：`ChartLiveFlow` 引入单线程后台 PNG 写盘队列并在任务结束与异常保存前统一 `flush`；`submit_online_ready()` 复用紧邻 `verify_chart_start()` + `disable_mv()` 后的有效帧，消除准备提交前重复截图与 OCR。
-- **演奏子进程待命预热与开演前防争抢**：在 ADB 协力选曲提交／随机选曲期间后台预热 `chart_worker` 待命进程（通过原子 `job.tmp → job.json` 与 `attempt_id` 令牌交接，并在退房、重连和任务退出时可靠回收）；开演前 1.5s 仅对高亮弹窗做轻量预检，避免子进程冷启动 DirectML OCR 与宿主点击争抢。
-- **同机实机对比（MuMuPlayer 15.0 `127.0.0.1:16416`，0 火）**：识别选曲至提交准备总耗时从 `2620 ms` 降至 `1438 ms`（-45.1%），其中后段 `wait_worker_ready` 从 `696 ms` 降至 `59 ms`（-91.5%）、`submit_online_ready` 从 `549 ms` 降至 `205 ms`（-62.6%），准备阶段冗余 `OL_Fatal` OCR 从 7～24 次降至 0 次。
+- **弹窗与演出后对话步进重置**：`SettlementNavigator` 在 `handle_modals()` 命中后重置步进为安全点击，避免关掉结算弹窗后下一帧直接发送 `ANDROID_KEYCODE_BACK`；`talk_handler()` 命中演出后对话（`LV_TalkMenu → LV_TalkSkip → LV_TalkSkipConfirm`）后重置步进并停用本轮剩余结算的 `BACK` 按键，彻底避免跳过对话返回主页的非纯黑淡入过渡帧误触「要关闭游戏吗？」。
+- **对话后停滞安全兜底**：在对话后停用 `BACK` 期间，若连续安全像素点击画面无变化，自动回退底部安全按钮 OCR 识别（保留限次重试保护），避免异常页面卡死。
+- **发 `BACK` 前过期帧实时复核**：当单轮识别耗时达到 `0.35s` 以上时，发送 `BACK` 前重新采一帧复核；若最新画面已变黑、弹出对话框、到达主页/目标页或发生大幅场景切换，则中止本次 `BACK` 并回主循环按新帧处理。
 
-### 生产日志故障修复（#65）
+### 长期运行内存与资源泄露修复（#68）
 
-- **领取任务奖励与主页返回**：
-  - 兼容已生成邀请码但尚未绑定邦友的「邀请邦友」页（识别顶部「创建邀请码 / 输入邀请码」标签及右下角「复制」+ 邦友邀请标识并安全跳过），不再阻塞后续 `EX任务`。
-  - 「全部领取 / 一键领取」点击前增加切页后二次稳定确认，避免动画闪烁误判按钮状态；继续坚持不盲目重放领取点击。
-  - `DailyFlow.home()` 优先识别已展开的「菜单」弹窗并直接返回主页，避免触发未知弹窗中断。
-- **同名成员技能升级**：
-  - 放宽空列表提示「没有可以进行技能练习的成员。」的 OCR 框高上限（`h <= 52`，适配实机 `h = 42`），保留精确文案与遮罩后列表全白校验。
-  - 点击 `SP_Tab` 后增加 `switch_to_skill_tab()` 确认到达 `SP_Filter` 再打开筛选；点击非消费的 `SP_Submit` 打开确认弹窗增加有界补点（预览变化即中止，绝不重放 `SP_ConfirmOK`）。
-- **选曲识别、MV 开关与谱面首键**：
-  - `title_key()` 新增经全曲库 833 首零冲突验证的日文新字体 / 繁简异体字归一化（解决 `絶対零度` 读作 `絕対零度` 导致挖矿中止）。
-  - `_live_effects_state()` 过滤装饰星号噪点（修复 `'OFF★'` 误报失败）。
-  - 联机最终歌曲识别支持按难度 `Lv.` 与 `SPECIAL` 可见性消歧，并对同名且当前难度同级的曲目（如 `オレンジ` id=316 / 676）自动探测区分难度（`HARD` Lv.19 vs Lv.22）唯一确认，同时保持 `_full_combo_sample()` 严格要求唯一曲名不放宽 FC 豁免。
-  - `compile_chart()` 兼容官方谱面中的合法单点非隐藏 `Slide`（如 792 `舞台に立って` EXPERT beat 124），继续拒绝空节点与单点 `Long`。
-  - `chart_sync.locate_note_y(..., color='green')` 补充纯绿高亮第三层兜底（`G > 200` 且强绿偏色），修复 `ロケットサイダー` / `WHAT AN EXPLOSION` 等绿条首键漏检导致的倒退或丢失报错，同时完全保持原有 `yakusoku` 回归精度。
-- **结算 BACK 防护与唤醒子页面恢复**：
-  - `SettlementNavigator` 禁止在纯黑过场帧与主页发送 `ANDROID_KEYCODE_BACK`；联机结算确认后跳过冗余判定区 OCR，并在 `NOW LOADING` 或到达目标页时禁止 `BACK`，避免意外弹出退出游戏确认。
-  - `WakeupFlow` 识别游戏已登录并停留在子页面（如交换所、礼物箱）时的高亮菜单按钮与「菜单」弹窗（优先于登录阻断词检查），通过「菜单 → 主页」安全返回主页，避免触发盲目保底点击。
+- **修复 Agent 与 `MaaTasker` 释放顺序**：新增 `tools/patches/mfaa-agent-dispose-leak.patch`，在 `AgentHelper.KillSingleAgent` 中先释放 `MaaAgentClient` 再释放底层 `Process`，并在 `DisposeMaaTasker` 的 `finally` 中兜底幂等释放 `Controller` 与 `Resource`，消除重连时的 `释放 MaaTasker 失败：No process is associated with this object.` 警告与 `MaaResource` / ONNX Runtime (DirectML) Session 泄露，解决连续多日运行后触发 `0xc0000409` 崩溃的问题。
+
+### 文档与工程维护（#67、#69）
+
+- **代打演出前置配置提示**：在 `README.md` 的功能一览、快速开始及各代打演出章节显著强调首次使用前需按「代打推荐设定」运行「演出预先设置」。
+- **CI 打包产物优化**：`.github/workflows/install.yml` 改为仅在 `v*` 标签发版或手动触发时上传 `windows-package` 产物并将保留时间设为 1 天，避免临时 Artifacts 长期累积。
 
 ### 验证范围
 
-- **单元测试与 CI**：PR #64 与 PR #65 均在 GitHub Actions 通过 `resource`（全量 1,365 项 `unittest`、资源检查、JSON Schema 校验）与 `windows` 完整打包及 UI／升级／任务迁移验证；新增 `test_online_prep_perf.py`（16 项）与 `test_v0714_log_fixes.py`（17 项）。
-- **真实故障回放与实机验证（MuMuPlayer 15.0 `127.0.0.1:16416`）**：
-  - 真实故障截图 MaaFW OCR 回放验证：`邀请邦友` 跳过、`没有可以进行技能练习的成员。` 空列表确认、`'OFF★'` 识别、`絕対零度` 匹配 id=791、`ロケットサイダー` 绿条首键定位 `y=131.0` 及官方 792 谱面编译全部通过。
-  - 实机验证通过：协力演出 2 轮完整预热与异步存图（0 火，测完恢复 3 火）、已打开菜单执行 `home()`、礼物子页面执行 `开始唤醒` 零保底点击回主页、`领取任务奖励` 全 8 标签遍历以及 `同名成员技能升级` 切页确认与筛选全选。
+- **单元测试与 CI**：PR #67、#68、#69 均通过 GitHub Actions `check / resource` 与 `package / windows` 全量测试、打包、UI、升级与任务迁移验证；新增 `test_agent_dispose_patch.py` 并在 `test_settlement_navigator.py` 补充 5 组结算竞态与回退回归测试（16/16 通过）。
 
 完整解压后运行根目录 MaaBanG.exe，也可使用整包更新。更新后重新启动 MaaBanG。
