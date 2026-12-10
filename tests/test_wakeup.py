@@ -63,6 +63,26 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(decision[:2], ('click', '关闭启动页面'))
         self.assertEqual(decision[2].text, '关闭')
 
+    def test_kirakira_pass_expired_modal_cancels_without_blocking_or_entering_store(self):
+        hits = [
+            hit('KiraKira PASS已到期', (376, 157, 275, 28)),
+            hit('「KiraKira PASS」的有效期已到期。', (445, 226, 384, 28)),
+            hit('「KiraKira PASS」的更新需要前往', (458, 328, 371, 24)),
+            hit('「星石商店」>「KiraKira PASS」', (457, 353, 365, 25)),
+            hit('进行续费。', (576, 377, 111, 28)),
+            hit('要前往「星石商店」吗？', (506, 428, 254, 25)),
+            hit('取消', (471, 504, 70, 38)),
+            hit('前往星石商店', (674, 506, 186, 34)),
+        ]
+        decision = self.decide(*hits, modal=True)
+        self.assertEqual(decision[:2], ('click', '关闭月卡到期提示'))
+        self.assertEqual(decision[2].text, '取消')
+        # Non-modal background text must not click.
+        self.assertEqual(self.decide(*hits, modal=False)[0], 'unknown')
+        # App store client updates remain blocked.
+        for prompt in ('前往应用商店更新客户端', '前往商店下载最新版本', '前往应用市场更新'):
+            self.assertEqual(self.decide(hit(prompt), hit('确定'), modal=True)[0], 'blocked')
+
     def test_click_rechecks_account_even_between_periodic_checks(self):
         flow = WakeupFlow.__new__(WakeupFlow)
         flow.game = SimpleNamespace(user=0, package='com.bilibili.star.bili',

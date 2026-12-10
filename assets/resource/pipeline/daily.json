@@ -292,7 +292,8 @@
         "recognition": "TemplateMatch",
         "template": "daily/FiveStarReveal.png",
         "roi": [735, 440, 390, 160],
-        "threshold": 0.85
+        "threshold": 0.85,
+        "green_mask": true
     },
     "DY_FullscreenMemberReveal": {
         "recognition": "TemplateMatch",

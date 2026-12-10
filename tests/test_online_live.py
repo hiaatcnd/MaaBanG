@@ -548,6 +548,44 @@ class OnlineFlowTests(unittest.TestCase):
             with patch('online_live.time.monotonic',return_value=600):
                 flow.guard_room()
 
+    def test_coop_room_powers_retry_transient_blank_power_then_succeed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            flow=self.make_flow(folder)
+            flow.snap=Mock()
+            flow.reco=Mock(return_value=True)
+            flow.pause=Mock()
+            # First frame reads required 290000 but current power is still animating (blank).
+            flow.text=Mock(side_effect=['290000','','290000','402114'])
+            now=[0.]
+            flow.pause.side_effect=lambda s:now.__setitem__(0,now[0]+s)
+            with patch('online_live.time.monotonic',side_effect=lambda:now[0]):
+                minimum,power=flow._read_coop_room_powers(timeout=4)
+            self.assertEqual((minimum,power),(290000,402114))
+            self.assertEqual(flow.snap.call_count,1)
+            flow.pause.assert_called_once_with(.25)
+
+    def test_coop_room_powers_stop_if_room_page_leaves_or_timeout_exhausted(self):
+        with tempfile.TemporaryDirectory() as folder:
+            flow=self.make_flow(folder)
+            flow.snap=Mock(); flow.pause=Mock()
+            flow.reco=Mock(return_value=None)
+            flow.text=Mock(side_effect=['290000',''])
+            with patch('online_live.time.monotonic',side_effect=[0.,0.1]):
+                with self.assertRaisesRegex(RuntimeError,'页面已离开'):
+                    flow._read_coop_room_powers(timeout=4)
+            self.assertEqual(flow.snap.call_count,1)
+
+        with tempfile.TemporaryDirectory() as folder:
+            flow=self.make_flow(folder)
+            flow.snap=Mock(); flow.reco=Mock(return_value=True)
+            now=[0.]
+            flow.pause=Mock(side_effect=lambda s:now.__setitem__(0,now[0]+s))
+            flow.text=Mock(side_effect=lambda roi:'290000' if roi==[550,385,190,70] else '')
+            with patch('online_live.time.monotonic',side_effect=lambda:now[0]):
+                with self.assertRaisesRegex(RuntimeError,'无法确认当前综合能力：'):
+                    flow._read_coop_room_powers(timeout=0.5)
+            self.assertEqual(flow.snap.call_count,2)
+
 
 if __name__=='__main__':
     unittest.main()
