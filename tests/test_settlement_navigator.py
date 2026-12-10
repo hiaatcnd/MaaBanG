@@ -300,6 +300,189 @@ class SettlementNavigatorTests(unittest.TestCase):
         self.assertEqual(flow.report['settlement']['back_presses'], 0)
         self.assertEqual(flow.report['settlement']['accelerate_clicks'], 0)
 
+    def test_talk_skip_disables_back_on_non_black_fade_into_home(self):
+        # Reproduces the coop log failure: safe click primes BACK, then post-live talk
+        # (LV_TalkMenu -> LV_TalkSkip -> LV_TalkSkipConfirm) transitions via a non-black
+        # fade frame (Home map visible, CU_HomeBand not yet slid in) into Home.
+        for use_custom_handler in (False, True):
+            with self.subTest(custom_talk=use_custom_handler):
+                frames = [
+                    _solid_frame(30),  # 0: settlement screen -> safe click primes BACK
+                    _solid_frame(40),  # 1: LV_TalkMenu
+                    _solid_frame(50),  # 2: LV_TalkSkip
+                    _solid_frame(60),  # 3: LV_TalkSkipConfirm
+                    _solid_frame(95),  # 4: non-black fade into Home (CU_HomeBand still absent)
+                    _solid_frame(120), # 5: Home ready (CU_HomeBand visible)
+                ]
+                flow, state = _fake_flow(frames)
+                talk_nodes = {1: 'LV_TalkMenu', 2: 'LV_TalkSkip', 3: 'LV_TalkSkipConfirm'}
+                flow.reco.side_effect = lambda node: (
+                    talk_nodes.get(state['index']) == node
+                    or (state['index'] >= 5 and node == 'CU_HomeBand')
+                )
+
+                def custom_talk():
+                    node = talk_nodes.get(state['index'])
+                    if not node:
+                        return False
+                    if node == 'LV_TalkSkipConfirm':
+                        flow.tap(770, 448)
+                    else:
+                        flow.click(node)
+                    return True
+
+                policy = SettlementPolicy(
+                    label='协力演出',
+                    destinations=lambda: bool(flow.reco('CU_HomeBand')),
+                    handle_talk=custom_talk if use_custom_handler else None,
+                    dialog_box_fn=lambda img: None,
+                    clock=lambda: state['clock'],
+                )
+                SettlementNavigator(flow, policy).run()
+                self.assertEqual(flow.report['settlement']['back_presses'], 0)
+                self.assertNotIn(('key', ANDROID_KEYCODE_BACK), state['actions'])
+                self.assertEqual(state['actions'][-1], ('click', *SAFE_ADVANCE_POINT))
+
+    def test_post_talk_stagnant_screen_falls_back_to_footer_without_back(self):
+        # If a static button screen unexpectedly follows talk, bounded safe clicks
+        # fall back to explicit footer OCR without sending Android BACK.
+        still = _solid_frame(80)
+        done = _solid_frame(150)
+        flow, state = _fake_flow([still])
+        scene = {'stage': 'talk'}
+        button = SimpleNamespace(box=[1000, 620, 120, 45])
+        flow.hit_text.return_value = button
+
+        def snap():
+            flow.image = done if scene['stage'] == 'done' else still
+
+        def handle_talk():
+            if scene['stage'] == 'talk':
+                flow.tap(770, 448)
+                scene['stage'] = 'static'
+                return True
+            return False
+
+        flow.snap.side_effect = snap
+        flow.tap_hit.side_effect = lambda hit: (
+            state['actions'].append(('tap_hit', hit)),
+            scene.update(stage='done'),
+        )
+        policy = SettlementPolicy(
+            label='协力演出',
+            destinations=lambda: scene['stage'] == 'done',
+            handle_talk=handle_talk,
+            dialog_box_fn=lambda img: None,
+            clock=lambda: state['clock'],
+            back_stagnant_limit=2,
+        )
+        SettlementNavigator(flow, policy).run()
+        self.assertEqual(flow.report['settlement']['back_presses'], 0)
+        self.assertEqual(flow.report['settlement']['fallback_clicks'], 1)
+        self.assertEqual(state['actions'], [
+            ('tap', 770, 448),
+            ('click', *SAFE_ADVANCE_POINT),
+            ('click', *SAFE_ADVANCE_POINT),
+            ('tap_hit', button),
+        ])
+
+        # Stuck footer button after talk still stops after max_same_control_clicks.
+        flow2, state2 = _fake_flow([still])
+        stage2 = {'talk_done': False}
+        flow2.hit_text.return_value = button
+        flow2.snap.side_effect = lambda: setattr(flow2, 'image', still)
+
+        def handle_talk2():
+            if not stage2['talk_done']:
+                flow2.tap(770, 448)
+                stage2['talk_done'] = True
+                return True
+            return False
+
+        policy2 = SettlementPolicy(
+            label='协力演出',
+            destinations=lambda: False,
+            handle_talk=handle_talk2,
+            dialog_box_fn=lambda img: None,
+            clock=lambda: state2['clock'],
+            back_stagnant_limit=2,
+            max_same_control_clicks=3,
+        )
+        with self.assertRaisesRegex(FlowError, '3 次后画面未变化'):
+            SettlementNavigator(flow2, policy2).run()
+        self.assertEqual(flow2.report['settlement']['back_presses'], 0)
+        self.assertEqual(flow2.report['settlement']['fallback_clicks'], 2)
+
+    def test_modal_action_resets_cadence_before_back(self):
+        frames = [_solid_frame(20), _solid_frame(40), _solid_frame(80), _solid_frame(120)]
+        flow, state = _fake_flow(frames)
+        policy = SettlementPolicy(
+            label='协力演出',
+            destinations=lambda: state['index'] >= 3,
+            handle_modals=lambda: state['index'] == 1,
+            dialog_box_fn=lambda img: None,
+            clock=lambda: state['clock'],
+        )
+        SettlementNavigator(flow, policy).run()
+        self.assertEqual(flow.report['settlement']['back_presses'], 0)
+        self.assertEqual(state['actions'], [
+            ('click', *SAFE_ADVANCE_POINT),
+            ('click', *SAFE_ADVANCE_POINT),
+        ])
+
+    def test_stale_frame_recheck_aborts_back_when_screen_transitions_to_home(self):
+        # Frame 0: safe click primes BACK.
+        # Frame 1: long recognition (>= back_recheck_age_s) before BACK; recheck snaps
+        # Frame 2 (transitioned to Home) and aborts BACK instead of opening exit dialog.
+        frames = [_solid_frame(20), _solid_frame(40), _solid_frame(140), _solid_frame(140)]
+        flow, state = _fake_flow(frames)
+        flow.reco.side_effect = lambda node: state['index'] >= 2 and node == 'CU_HomeBand'
+
+        def slow_on_frame():
+            if state['index'] == 1:
+                state['clock'] += 1.0
+
+        policy = SettlementPolicy(
+            label='协力演出',
+            destinations=lambda: bool(flow.reco('CU_HomeBand')),
+            on_frame=slow_on_frame,
+            dialog_box_fn=lambda img: None,
+            clock=lambda: state['clock'],
+            back_recheck_age_s=0.35,
+        )
+        SettlementNavigator(flow, policy).run()
+        self.assertEqual(flow.report['settlement']['back_presses'], 0)
+        self.assertEqual(flow.report['settlement']['back_rechecks'], 1)
+        self.assertEqual(flow.report['settlement']['back_recheck_aborts'], 1)
+        self.assertEqual(state['actions'], [('click', *SAFE_ADVANCE_POINT)])
+
+    def test_stale_frame_recheck_allows_back_when_settlement_frame_is_stable(self):
+        # Frame 0: safe click; Frame 1 & recheck Frame 2: same stable settlement screen
+        # (minor animation diff < threshold); BACK proceeds and Frame 3 reaches destination.
+        frames = [_solid_frame(20), _solid_frame(50), _solid_frame(52), _solid_frame(160)]
+        flow, state = _fake_flow(frames)
+
+        def slow_on_frame():
+            if state['index'] == 1:
+                state['clock'] += 1.0
+
+        policy = SettlementPolicy(
+            label='协力演出',
+            destinations=lambda: state['index'] >= 3,
+            on_frame=slow_on_frame,
+            dialog_box_fn=lambda img: None,
+            clock=lambda: state['clock'],
+            back_recheck_age_s=0.35,
+        )
+        SettlementNavigator(flow, policy).run()
+        self.assertEqual(flow.report['settlement']['back_rechecks'], 1)
+        self.assertEqual(flow.report['settlement']['back_recheck_aborts'], 0)
+        self.assertEqual(flow.report['settlement']['back_presses'], 1)
+        self.assertEqual(state['actions'], [
+            ('click', *SAFE_ADVANCE_POINT),
+            ('key', ANDROID_KEYCODE_BACK),
+        ])
+
 
 if __name__ == '__main__':
     unittest.main()

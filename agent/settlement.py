@@ -88,6 +88,8 @@ class SettlementPolicy:
     post_fallback_wait_s: float = 0.0
     back_stagnant_limit: int = 2
     max_same_control_clicks: int = 3
+    back_recheck_age_s: float = 0.35
+    back_recheck_change_threshold: float = 12.0
     check_live_failed: bool = False
     require_clear_before_destination: bool = True
     dialog_box_fn: object = dialog_box
@@ -102,10 +104,14 @@ class SettlementNavigator:
         self.policy = policy
         self._cadence_disabled = False
         self._next_step = 'accelerate'
+        self._back_disabled_after_talk = False
         self._back_sent_any = False
         self._awaiting_back_effect = False
         self._before_back_thumb = None
         self._back_stagnant_streak = 0
+        self._awaiting_safe_effect = False
+        self._before_safe_thumb = None
+        self._safe_stagnant_streak = 0
         self._fallback_logged = False
         self._last_footer_box = None
         self._last_footer_thumb = None
@@ -116,6 +122,8 @@ class SettlementNavigator:
             'accelerate_clicks': 0,
             'back_presses': 0,
             'back_fallbacks': 0,
+            'back_rechecks': 0,
+            'back_recheck_aborts': 0,
             'fallback_clicks': 0,
             'modal_actions': 0,
             'talk_actions': 0,
@@ -133,10 +141,12 @@ class SettlementNavigator:
             return False
         return True
 
-    def _safe_click(self):
+    def _safe_click(self, *, track_stagnation=False):
         _check_stop(self.flow)
         _invalidate(self.flow)
         ctrl = self.flow.controller
+        if track_stagnation:
+            self._before_safe_thumb = _frame_thumbnail(getattr(self.flow, 'image', None))
         try:
             job = ctrl.post_click(*SAFE_ADVANCE_POINT)
             ok = bool(job.wait().succeeded)
@@ -148,7 +158,29 @@ class SettlementNavigator:
             log(f'[{self.policy.label}] 结算安全像素点击未确认，回退常规控件识别', level='warn')
             return False
         self.stats['accelerate_clicks'] += 1
+        if track_stagnation:
+            self._awaiting_safe_effect = True
         return True
+
+    def _recheck_before_back(self, snap_thumb):
+        """Re-capture right before BACK when recognition took long enough to transition."""
+        self.stats['back_rechecks'] += 1
+        self.flow.snap()
+        fresh_image = getattr(self.flow, 'image', None)
+        fresh_thumb = _frame_thumbnail(fresh_image)
+        if _is_black_frame(fresh_image):
+            self.stats['back_recheck_aborts'] += 1
+            return False, False, True
+        if _frame_changed(snap_thumb, fresh_thumb, threshold=self.policy.back_recheck_change_threshold):
+            self.stats['back_recheck_aborts'] += 1
+            return False, True, True
+        if self.policy.dialog_box_fn(fresh_image) is not None:
+            self.stats['back_recheck_aborts'] += 1
+            return False, False, False
+        if self.flow.reco('CU_HomeBand') or self.policy.destinations():
+            self.stats['back_recheck_aborts'] += 1
+            return False, False, False
+        return True, False, False
 
     def _send_back(self):
         _check_stop(self.flow)
@@ -282,6 +314,7 @@ class SettlementNavigator:
             while policy.clock() < deadline:
                 _check_stop(self.flow)
                 self.flow.snap()
+                snap_at = policy.clock()
                 current_thumb = _frame_thumbnail(getattr(self.flow, 'image', None))
                 if self._awaiting_back_effect:
                     self._awaiting_back_effect = False
@@ -290,6 +323,12 @@ class SettlementNavigator:
                         self._fallback_logged = False
                     else:
                         self._back_stagnant_streak += 1
+                if self._awaiting_safe_effect:
+                    self._awaiting_safe_effect = False
+                    if _frame_changed(self._before_safe_thumb, current_thumb):
+                        self._safe_stagnant_streak = 0
+                    else:
+                        self._safe_stagnant_streak += 1
 
                 if callable(policy.guard_frame) and policy.guard_frame():
                     return
@@ -299,7 +338,9 @@ class SettlementNavigator:
 
                 if callable(policy.handle_modals) and policy.handle_modals():
                     self.stats['modal_actions'] += 1
+                    self._next_step = 'accelerate'
                     self._back_stagnant_streak = 0
+                    self._safe_stagnant_streak = 0
                     self._fallback_logged = False
                     self._same_footer_clicks = 0
                     overlay_since = None
@@ -309,7 +350,12 @@ class SettlementNavigator:
                 if talk_handler():
                     if callable(policy.handle_talk):
                         self.stats['talk_actions'] += 1
+                    # Post-live story/talk transitions directly toward Home; never send
+                    # Android BACK on a following fade/transition frame.
+                    self._next_step = 'accelerate'
+                    self._back_disabled_after_talk = True
                     self._back_stagnant_streak = 0
+                    self._safe_stagnant_streak = 0
                     self._fallback_logged = False
                     self._same_footer_clicks = 0
                     overlay_since = None
@@ -338,10 +384,18 @@ class SettlementNavigator:
                         return
 
                 allow_back = policy.allow_back_now() if callable(policy.allow_back_now) else True
+                effective_allow_back = allow_back and not self._back_disabled_after_talk
                 can_cadence = self._can_cadence()
 
-                if can_cadence and not allow_back:
-                    if self._safe_click():
+                if can_cadence and not effective_allow_back:
+                    if self._back_disabled_after_talk and self._safe_stagnant_streak >= policy.back_stagnant_limit:
+                        self._before_safe_thumb = current_thumb
+                        if self._fallback_advance():
+                            self._awaiting_safe_effect = True
+                            if policy.post_fallback_wait_s > 0:
+                                _pause(self.flow, policy.post_fallback_wait_s)
+                            continue
+                    if self._safe_click(track_stagnation=self._back_disabled_after_talk):
                         _pause(self.flow, policy.accelerate_wait_s)
                         continue
                     can_cadence = False
@@ -358,6 +412,15 @@ class SettlementNavigator:
                         if _is_black_frame(getattr(self.flow, 'image', None)) or self.flow.reco('CU_HomeBand'):
                             _pause(self.flow, policy.accelerate_wait_s)
                             continue
+                        if (policy.back_recheck_age_s is not None
+                                and (policy.clock() - snap_at) >= policy.back_recheck_age_s):
+                            ok_to_back, scene_changed, should_pause = self._recheck_before_back(current_thumb)
+                            if not ok_to_back:
+                                if scene_changed:
+                                    self._next_step = 'accelerate'
+                                if should_pause:
+                                    _pause(self.flow, policy.accelerate_wait_s)
+                                continue
                         if self._send_back():
                             self._next_step = 'accelerate'
                             _pause(self.flow, policy.back_wait_s)
