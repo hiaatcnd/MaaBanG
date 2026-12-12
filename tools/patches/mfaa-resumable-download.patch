@@ -1,0 +1,91 @@
+diff --git a/MFAAvalonia/Helper/VersionChecker.cs b/MFAAvalonia/Helper/VersionChecker.cs
+index ac410e0..8210545 100644
+--- a/MFAAvalonia/Helper/VersionChecker.cs
++++ b/MFAAvalonia/Helper/VersionChecker.cs
+@@ -855,16 +855,27 @@ public static class VersionChecker
+ 
+         if (!isLocalPackage)
+         {
+-            SetStatusText(textBlock, downloadSpeedTextBlock, LangKeys.Downloading.ToLocalization());
+-            SetProgress(progress, 0);
+-            (var downloadStatus, tempZipFilePath) = await DownloadWithRetry(downloadUrl, tempZipFilePath, progress, 3, textBlock, downloadSpeedTextBlock);
+-            LoggerHelper.Info($"已下载更新包到临时文件：文件={tempZipFilePath}");
+-            if (!downloadStatus)
++            var reuseVerifiedDownload = !string.IsNullOrWhiteSpace(sha256)
++                && File.Exists(tempZipFilePath)
++                && await VerifyFileSha256Async(tempZipFilePath, sha256);
++            if (reuseVerifiedDownload)
+             {
+-                Dismiss(sukiToast);
+-                ToastHelper.Warn(LangKeys.Warning.ToLocalization(), LangKeys.DownloadFailed.ToLocalization());
+-                Instances.RootViewModel.SetUpdating(false);
+-                return;
++                LoggerHelper.Info($"复用已校验通过的缓存更新包：文件={tempZipFilePath}");
++                SetProgress(progress, 100);
++            }
++            else
++            {
++                SetStatusText(textBlock, downloadSpeedTextBlock, LangKeys.Downloading.ToLocalization());
++                SetProgress(progress, 0);
++                (var downloadStatus, tempZipFilePath) = await DownloadWithRetry(downloadUrl, tempZipFilePath, progress, 3, textBlock, downloadSpeedTextBlock);
++                LoggerHelper.Info($"已下载更新包到临时文件：文件={tempZipFilePath}");
++                if (!downloadStatus)
++                {
++                    Dismiss(sukiToast);
++                    ToastHelper.Warn(LangKeys.Warning.ToLocalization(), LangKeys.DownloadFailed.ToLocalization());
++                    Instances.RootViewModel.SetUpdating(false);
++                    return;
++                }
+             }
+         }
+         else
+@@ -2223,19 +2234,28 @@ public static class VersionChecker
+         TextBlock? downloadSizeTextBlock = null,
+         TextBlock? downloadSpeedTextBlock = null)
+     {
++        var lastPath = savePath;
+         for (int i = 0; i < retries; i++)
+         {
+             try
+             {
+-                return await DownloadFileAsync(url, savePath, progress, downloadSizeTextBlock, downloadSpeedTextBlock);
++                var (ok, resolvedPath) = await DownloadFileAsync(url, savePath, progress, downloadSizeTextBlock, downloadSpeedTextBlock);
++                lastPath = resolvedPath;
++                if (ok)
++                    return (true, resolvedPath);
++                if (i < retries - 1)
++                {
++                    LoggerHelper.Warning($"下载未完成，准备续传重试：第 {i + 1}/{retries} 次");
++                    await Task.Delay(2000 * (i + 1));
++                }
+             }
+-            catch (WebException ex) when (i < retries - 1)
++            catch (Exception ex) when (i < retries - 1 && (ex is WebException or HttpRequestException or IOException or OperationCanceledException))
+             {
+-                LoggerHelper.Warning($"下载失败，准备重试：第 {i + 1}/{retries} 次，状态={ex.Status}");
++                LoggerHelper.Warning($"下载失败，准备续传重试：第 {i + 1}/{retries} 次，原因={ex.Message}");
+                 await Task.Delay(2000 * (i + 1));
+             }
+         }
+-        return (false, savePath);
++        return (false, lastPath);
+     }
+ 
+     private static string BuildArguments(string source, string target, string oldName, string newName)
+@@ -3188,6 +3208,16 @@ public static class VersionChecker
+         ProgressBar? progressBar,
+         TextBlock? downloadSizeTextBlock = null,
+         TextBlock? downloadSpeedTextBlock = null)
++    {
++        return await MaaBanGDownload.DownloadFileAsync(url, filePath, progressBar, downloadSizeTextBlock, downloadSpeedTextBlock);
++    }
++
++    async private static Task<(bool, string)> DownloadFileLegacyAsync(
++        string url,
++        string filePath,
++        ProgressBar? progressBar,
++        TextBlock? downloadSizeTextBlock = null,
++        TextBlock? downloadSpeedTextBlock = null)
+     {
+         var targetFilePath = filePath;
+         try

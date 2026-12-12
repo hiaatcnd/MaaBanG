@@ -492,5 +492,36 @@ class AndroidUserTests(unittest.TestCase):
         with patch('wakeup_host.pause'), self.assertRaisesRegex(WakeupError, '未确认游戏属于用户'):
             game.launch()
 
+    def test_command_defaults_cwd_to_executable_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            emu_dir = Path(folder) / 'nx_main'
+            emu_dir.mkdir()
+            cli = emu_dir / 'mumu-cli.exe'
+            cli.touch()
+            fake = Mock()
+            fake.__enter__ = Mock(return_value=fake)
+            fake.__exit__ = Mock(return_value=False)
+            fake.communicate.return_value = ('ok', '')
+            fake.returncode = 0
+            with patch('wakeup_host.subprocess.Popen', return_value=fake) as popen:
+                self.assertEqual(command([cli, 'control', '--vmindex', '0', 'launch']), 'ok')
+            self.assertEqual(popen.call_args.kwargs.get('cwd'), str(emu_dir))
+
+    def test_command_respects_explicit_cwd_and_relative_executable(self):
+        with tempfile.TemporaryDirectory() as folder:
+            custom_dir = Path(folder) / 'custom'
+            custom_dir.mkdir()
+            fake = Mock()
+            fake.__enter__ = Mock(return_value=fake)
+            fake.__exit__ = Mock(return_value=False)
+            fake.communicate.return_value = ('ok', '')
+            fake.returncode = 0
+            with patch('wakeup_host.subprocess.Popen', return_value=fake) as popen:
+                self.assertEqual(command(['adb', 'devices'], cwd=custom_dir), 'ok')
+            self.assertEqual(popen.call_args.kwargs.get('cwd'), str(custom_dir))
+            with patch('wakeup_host.subprocess.Popen', return_value=fake) as popen:
+                self.assertEqual(command(['adb', 'devices']), 'ok')
+            self.assertIsNone(popen.call_args.kwargs.get('cwd'))
+
 
 if __name__ == '__main__': unittest.main()

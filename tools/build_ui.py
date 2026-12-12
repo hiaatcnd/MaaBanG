@@ -44,6 +44,7 @@ def build_ui():
     verify_runtime_pin(source_dir / 'MFAAvalonia/MFAAvalonia.csproj', version)
     output = cache / 'ui-build'
     shutil.copy2(ROOT / 'tools/MaaBanGUpdate.cs', source_dir / 'MFAAvalonia/Helper/MaaBanGUpdate.cs')
+    shutil.copy2(ROOT / 'tools/MaaBanGDownload.cs', source_dir / 'MFAAvalonia/Helper/MaaBanGDownload.cs')
     shutil.copy2(ROOT / 'tools/MaaBanGSongCatalog.cs', source_dir / 'MFAAvalonia/Helper/MaaBanGSongCatalog.cs')
     for filename in ('MaaBanGBestdori.cs', 'MaaBanGBestdoriRunner.cs', 'MaaBanGWakeup.cs', 'MaaBanGPathPicker.cs', 'MaaBanGExit.cs'):
         shutil.copy2(ROOT / 'tools' / filename, source_dir / 'MFAAvalonia/Helper' / filename)
