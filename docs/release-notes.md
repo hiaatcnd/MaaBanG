@@ -1,21 +1,21 @@
-## MaaBanG v0.7.20
+## MaaBanG v0.7.21
 
-修复近期日常与协力演出运行中出现的 5 项典型故障（#71）：协力房间综合能力瞬态 OCR 漏检、5★ 全屏新卡展示页跨背景识别失败、演出中断线「中断 / 继续」弹窗未处理、同名曲 FC 复核未消歧，以及「KiraKira PASS已到期」弹窗误触发客户端更新拦截。
+整包更新支持多线程分块与跨重启断点续传，同时修复「开始唤醒」拉起 MuMu 模拟器与 ADB 进程继承安装目录作为工作目录导致更新搬移被拒绝的问题，并增强目录占用诊断信息（#73）。
 
-### 协力与联网演出修复（#71）
+### 整包更新下载加速与断点续传（#73）
 
-- **选择房间综合能力重拍重试**：`OnlineLiveFlow._read_coop_room_powers()` 在刚进入「选择房间」或切换「普通 / 特别」标签导致综合能力数字尚未稳定时，在确认仍处于 `OL_RoomPage` 且响应停止请求的前提下最多等待 4 秒、每 `0.25s` 重拍复读，消除偶发 `无法确认当前综合能力：` 中断。
-- **演出断线「中断 / 继续」弹窗恢复**：`OnlineLiveFlow.recover_room()` 识别到连接错误弹窗外框时，新增对左「中断」+ 右「继续」双按钮的严格校验，点击左侧「中断」退出恢复（绝不点「继续」），保留最多 3 次补点上限与原因日志，避免弹窗残留连带阻塞后续日常任务。
-- **同名曲 ONLY_UNFC 复核消歧**：`OnlineLiveFlow._full_combo_sample()` 在 `final_song(title)` 遇到同名曲（如 `410 閃光` Lv.26 与 `467 閃光` Lv.27）时，结合同一帧已选中的目标难度、`special` 可见性及当前等级再次消歧；若当前帧仍无法唯一确认或曲目不符，依然拒绝放行全连且不发点击。
+- **多线程 HTTP Range 分块下载与跨重启续传**：新增 `tools/MaaBanGDownload.cs` 与 `tools/patches/mfaa-resumable-download.patch`。当服务端支持 `Range` 且包体 ≥ 4 MiB 时自动启用 8 线程（可通过 `MAABANG_DOWNLOAD_CONCURRENCY` 调整，1～16）× 2 MiB 分块并行下载，持久化 `.part` 与 `.part.meta.json` 实现跨重试、跨进程重启断点续传；若服务端不支持 Range 则自动回退到带单读超时保护的单流下载。
+- **卡死超时与 GitHub 302 SAS 签名自动刷新**：为每次网络读取增加 20 秒单读卡死超时，遇到半开连接/假死快速重试单个 2 MiB 分块；共享重定向链接并在收到 `401/403/404/410/416` 或缓存超过 15 分钟时自动重新跟随原链接刷新 GitHub 限时签名，并校验 `Content-Range` 与远程校验标识，不因签名过期丢弃已下进度。
+- **修复失败重试与已校验缓存复用**：修复 `VersionChecker.DownloadWithRetry` 因底层捕获异常返回 `(false, path)` 而实际从未触发重试的问题；若临时目录中已存在远程 SHA256 校验通过的缓存安装包，则直接复用跳过重复下载。
 
-### 免费招募与开始唤醒修复（#71）
+### 唤醒工作目录隔离与目录占用诊断（#73）
 
-- **5★ 全屏新卡展示页跨背景模板**：重制 `assets/resource/image/daily/FiveStarReveal.png` 为纯 5 颗金星前景模板并在 `DY_FiveStarReveal` 启用 `green_mask: true`，消除不同卡面背景色导致的模板匹配暴跌问题，避免免费招募抽到 5★ 新卡时卡在展示页超时并阻塞后续领取礼物与任务奖励。
-- **KiraKira PASS 到期弹窗安全取消**：细化 `agent/data/wakeup_rules.json` 中客户端更新拦截正则，排除游戏内商店（星石/道具/兑换/贴纸/徽章/服装/乐器商店）并保留对外部应用商店/应用市场更新的拦截；新增 `关闭月卡到期提示` 弹窗规则，严格点击「取消」而不跳转星石商店。
+- **脱离安装目录的工作目录隔离**：`tools/MaaBanGWakeup.cs` 启动 `wakeup_host.py` / `exit_host.py` 时将 `WorkingDirectory` 从 `AppPaths.DataRoot`（安装目录内 `app\`）改为 `AppPaths.UserDataRoot`（`%USERPROFILE%\.maabang`）；`agent/wakeup_host.py` 的 `command()` 对绝对路径可执行文件默认以其所在目录作为 `cwd`，彻底避免新拉起的 `mumu-cli.exe`、`MuMuNxMain.exe` 与 `adb.exe` 继承安装目录句柄阻塞更新。
+- **更新器只读占用进程诊断**：`tools/MaaBanGUpdater.cs` 维持绝不强杀非 ADB 进程的安全约束，在目录搬移重试耗尽仍受阻时通过只读 `AdbDirectoryLock.DescribeBlockers()` 扫描同用户占用目标目录的进程，写入 `update-events.jsonl`（`directory-move-blockers` 事件）并在错误提示中明确列出占用进程名与 PID，便于排查旧版本遗留占用。
 
 ### 验证范围
 
-- **单元测试与 CI**：PR #71 已通过 GitHub Actions `check / resource`（`maa-tools check`、全量单元测试、JSON Schema 校验）与 `package / windows` 完整打包、UI、升级及任务迁移验证；本地全量运行 `unittest` 共 1,382 项（1,381 通过，0 失败，1 跳过——缺少私人等待/演出截图）。
-- **离线故障截图回放**：使用本地 4 张实录故障截图完成回放验证（综合能力重拍读取、5★ 深色背景匹配分 `0.9984` / 152 张 1280×720 负例最高 `0.3303`、断线弹窗点击「中断」、KiraKira PASS 弹窗点击「取消」）；本次未做实机联机运行。
+- **单元测试与 CI**：PR #73 已通过 GitHub Actions `check / resource`（`maa-tools check`、全量单元测试、JSON Schema 校验）与 `package / windows` 完整 .NET 10 UI 编译、整包构建、UI 冒烟、升级及任务迁移验证；本地全量运行 `unittest` 共 1,389 项（1,388 通过，0 失败，1 跳过——缺少私人等待/演出截图），含 `test_package_update.py` 20/20、`test_wakeup.py` 40/40、`test_resumable_download_patch.py` 5/5。
+- **未覆盖范围**：本次发布未做实机跨版本在线整包自更新与游戏联机实测；若从旧版本更新时仍因旧版唤醒拉起的 `MuMuNxMain.exe` 占用目录导致搬移受阻，先关闭旧模拟器进程后重试即可，升级至 `v0.7.21` 后新拉起的模拟器不再继承安装目录。
 
 完整解压后运行根目录 MaaBanG.exe，也可使用整包更新。更新后重新启动 MaaBanG。
