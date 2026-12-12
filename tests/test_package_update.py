@@ -267,6 +267,13 @@ return ''' + str(code) + '; }}')
             self.assertIsNone(process.poll())
             self.assertFalse(process.kill_marker.exists())
             self.assertFalse(process.connect_marker.exists())
+        error_log = (work / 'update-error.log').read_text(encoding='utf-8-sig')
+        self.assertIn(f'other-program.exe (PID {non_adb.pid})', error_log)
+        events = [json.loads(line) for line in (work / 'update-events.jsonl').read_text(encoding='utf-8').splitlines() if line.strip()]
+        blocker_events = [e for e in events if e.get('message') == 'directory-move-blockers']
+        self.assertTrue(blocker_events, 'Expected directory-move-blockers diagnostic event')
+        blocker_pids = {b['pid'] for b in blocker_events[-1]['detail']['blockers']}
+        self.assertIn(non_adb.pid, blocker_pids)
 
     def test_advertised_endpoint_owned_by_another_process_is_not_contacted(self):
         work = self.prepare()

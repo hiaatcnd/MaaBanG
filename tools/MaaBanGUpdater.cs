@@ -208,8 +208,12 @@ internal static class MaaBanGUpdater
                     if (releaseAdb) AdbDirectoryLock.Release(source, work);
                 }
                 if (attempt == 39)
+                {
+                    var blockers = AdbDirectoryLock.DescribeBlockers(source, work);
+                    var detail = String.IsNullOrEmpty(blockers) ? "" : " 检测到占用进程：" + blockers + "。";
                     throw new IOException("无法移动安装目录（" + phase + "）：仍有程序占用该目录，或当前账户没有改名权限。" +
-                        "请关闭占用该目录的程序后重试；更新器没有强制结束其他进程。目录：" + source, error);
+                        detail + "请关闭占用该目录的程序后重试；更新器没有强制结束其他进程。目录：" + source, error);
+                }
                 Thread.Sleep(250);
             }
         }
@@ -554,6 +558,90 @@ internal static class AdbDirectoryLock
         UpdateLog(work, "adb-exited", identity.Evidence());
     }
     static void UpdateLog(string work, string message, object detail) { MaaBanGUpdater.UpdateLog(work, message, detail); }
+    internal static string DescribeBlockers(string target, string work)
+    {
+        target = Canonical(target);
+        var budget = Stopwatch.StartNew();
+        var blockers = new List<object>();
+        var summary = new List<string>();
+        int selfPid;
+        using (var self = Process.GetCurrentProcess()) selfPid = self.Id;
+        string currentUser = null;
+        try
+        {
+            using (var current = WindowsIdentity.GetCurrent())
+                if (current.User != null) currentUser = current.User.Value;
+        }
+        catch { }
+        Process[] all;
+        try { all = Process.GetProcesses(); }
+        catch { return ""; }
+        try
+        {
+            foreach (var candidate in all)
+            {
+                if (budget.ElapsedMilliseconds >= 2000) break;
+                int pid = candidate.Id;
+                if (pid <= 4 || pid == selfPid) continue;
+                IntPtr process = IntPtr.Zero;
+                try
+                {
+                    process = OpenProcess(0x0400 | 0x0010, false, pid); // PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
+                    if (process == IntPtr.Zero) continue;
+                    if (currentUser != null && !String.Equals(Owner(process), currentUser, StringComparison.Ordinal))
+                        continue;
+                    var imageBuilder = new StringBuilder(32768);
+                    int length = imageBuilder.Capacity;
+                    if (!QueryFullProcessImageName(process, 0, imageBuilder, ref length)) continue;
+                    string image = Canonical(imageBuilder.ToString());
+                    bool imageInTarget = Within(image, target);
+                    string cwd = "";
+                    bool cwdInTarget = false;
+                    try
+                    {
+                        bool wow64;
+                        if (IsWow64Process(process, out wow64) && !(Environment.Is64BitOperatingSystem && !Environment.Is64BitProcess && !wow64))
+                        {
+                            int width = Environment.Is64BitOperatingSystem && !wow64 ? 8 : 4;
+                            long peb = 0;
+                            int returned;
+                            if (wow64 && Environment.Is64BitProcess)
+                            {
+                                IntPtr address;
+                                if (QueryWow64Peb(process, 26, out address, IntPtr.Size, out returned) == 0)
+                                    peb = address.ToInt64();
+                            }
+                            else
+                            {
+                                var basic = new ProcessBasicInformation();
+                                if (NtQueryInformationProcess(process, 0, ref basic, Marshal.SizeOf(basic), out returned) == 0)
+                                    peb = basic.Peb.ToInt64();
+                            }
+                            if (peb != 0)
+                            {
+                                long parameters = Pointer(process, peb + (width == 4 ? 0x10 : 0x20), width);
+                                cwd = Canonical(Unicode(process, parameters + (width == 4 ? 0x24 : 0x38), width));
+                                cwdInTarget = Within(cwd, target);
+                            }
+                        }
+                    }
+                    catch { }
+                    if (!imageInTarget && !cwdInTarget) continue;
+                    string name = Path.GetFileName(image);
+                    blockers.Add(new { pid = pid, name = name, image = image, cwd = cwd,
+                        reason = imageInTarget && cwdInTarget ? "image+cwd" : (imageInTarget ? "image" : "cwd") });
+                    if (summary.Count < 5)
+                        summary.Add(name + " (PID " + pid + ")");
+                }
+                catch { }
+                finally { if (process != IntPtr.Zero) CloseHandle(process); }
+            }
+        }
+        finally { foreach (var candidate in all) candidate.Dispose(); }
+        if (blockers.Count > 0)
+            UpdateLog(work, "directory-move-blockers", new { target = target, blockers = blockers });
+        return String.Join("、", summary.ToArray());
+    }
     internal static void Release(string target, string work)
     {
         target = Canonical(target);

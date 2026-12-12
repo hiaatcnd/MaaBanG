@@ -87,9 +87,12 @@ public partial class MaaProcessor
         var python = Path.Combine(AppPaths.DataRoot, "python", "python.exe");
         if (!File.Exists(python))
             python = Path.Combine(AppPaths.AgentDirectory, ".venv", "Scripts", "python.exe");
+        Directory.CreateDirectory(AppPaths.UserDataRoot);
         var start = new ProcessStartInfo(python)
         {
-            WorkingDirectory = AppPaths.DataRoot, UseShellExecute = false, CreateNoWindow = true,
+            // Keep child lifecycle tools and any emulator/ADB processes they spawn outside
+            // AppPaths.InstallRoot so package replacement is never blocked by an inherited cwd.
+            WorkingDirectory = AppPaths.UserDataRoot, UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
             StandardInputEncoding = new UTF8Encoding(false),
             StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8,

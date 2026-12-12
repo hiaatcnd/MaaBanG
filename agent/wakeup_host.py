@@ -22,10 +22,15 @@ def progress(message):
     print('[开始唤醒] ' + message, file=sys.stderr, flush=True)
 
 
-def command(args, *, timeout=15, check_stop=lambda: None, check=True):
+def command(args, *, timeout=15, check_stop=lambda: None, check=True, cwd=None):
     check_stop()
+    if cwd is None and args:
+        executable_path = Path(str(args[0]))
+        if executable_path.is_absolute() and executable_path.parent.is_dir():
+            cwd = executable_path.parent
     with subprocess.Popen([str(x) for x in args], stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, encoding='utf-8', errors='replace',
+                          cwd=str(cwd) if cwd is not None else None,
                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)) as process:
         deadline = time.monotonic() + timeout
         try:

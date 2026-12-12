@@ -122,6 +122,7 @@ def build(version):
         shutil.copy2(patch, source_bundle)
     shutil.copy2(ROOT / 'tools/build_ui.py', source_bundle)
     shutil.copy2(ROOT / 'tools/MaaBanGUpdate.cs', source_bundle)
+    shutil.copy2(ROOT / 'tools/MaaBanGDownload.cs', source_bundle)
     shutil.copy2(ROOT / 'tools/MaaBanGSongCatalog.cs', source_bundle)
     for filename in ('MaaBanGBestdori.cs', 'MaaBanGBestdoriRunner.cs', 'MaaBanGWakeup.cs', 'MaaBanGPathPicker.cs', 'MaaBanGExit.cs'):
         shutil.copy2(ROOT / 'tools' / filename, source_bundle)
