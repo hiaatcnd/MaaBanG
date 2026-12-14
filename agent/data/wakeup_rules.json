@@ -8,6 +8,7 @@
   ],
   "actions": [
     {"id": "活动下一步", "modal": false, "when": ["下一步|继续|点击|轻触|触摸|TAP|TOUCH|NEXT|CONTINUE"], "exclude": "是否.*(消耗|购买)|确认.*(购买|招募)|支付|付费|充值", "button": "下一步|继续|(?:点击|轻触|触摸)(?:屏幕)?(?:继续|下一步)?|(?:TAP|TOUCH).*(?:NEXT|CONTINUE|SCREEN)|NEXT|CONTINUE", "roi": [80, 400, 1120, 315]},
+    {"id": "公告翻页下一步", "modal": false, "when": ["版本更新|活动详情|活动介绍|活动预告|上一步", "下一步", "\\d+/\\d+"], "exclude": "是否.*(消耗|购买)|确认.*(购买|招募)|支付|充值", "button": "下一步", "roi": [80, 400, 1120, 315]},
     {"id": "关闭启动页面", "when": ["关闭"], "button": "关闭", "roi": [80, 400, 1120, 315]},
     {"id": "下载游戏资源", "modal": true, "when": ["下载|更新", "数据|资源|[0-9.]+[MG]B"], "exclude": "购买|消耗|星石|付费|招募|安装|商店|客户端", "button": "下载|开始下载|更新|确定|确认|OK", "roi": [100, 350, 1080, 350], "download": true},
     {"id": "进入游戏", "modal": false, "when": ["TAPTOSTART"], "button": "TAPTOSTART", "roi": [200, 400, 880, 290]},

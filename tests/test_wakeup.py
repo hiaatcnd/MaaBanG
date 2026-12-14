@@ -83,6 +83,34 @@ class PolicyTests(unittest.TestCase):
         for prompt in ('前往应用商店更新客户端', '前往商店下载最新版本', '前往应用市场更新'):
             self.assertEqual(self.decide(hit(prompt), hit('确定'), modal=True)[0], 'blocked')
 
+    def test_version_update_paged_promo_advances_and_closes_without_entering_store(self):
+        page2 = [
+            hit('【NeoFantasyOnline-时空轨迹-】版本更新！', (212, 58, 496, 33)),
+            hit('2/3', (992, 60, 57, 36)),
+            hit('伊芙特别专属幻化礼包登场', (453, 145, 369, 36)),
+            hit('付费星石×2000', (625, 340, 135, 22)),
+            hit('上一步', (209, 626, 100, 39)),
+            hit('下一步', (932, 626, 97, 39)),
+        ]
+        decision = self.decide(*page2, modal=False)
+        self.assertEqual(decision[:2], ('click', '公告翻页下一步'))
+        self.assertEqual(decision[2].text, '下一步')
+        # Modal dialogs and real purchase/payment confirmations must still be rejected.
+        self.assertEqual(self.decide(*page2, modal=True)[0], 'unknown')
+        for blocked_word in ('是否消耗星石', '确认购买', '支付', '充值'):
+            self.assertEqual(self.decide(*page2, hit(blocked_word, (400, 300, 200, 30)), modal=False)[0], 'unknown')
+        # Final page closes without clicking the star store shortcut.
+        page3 = [
+            hit('【NeoFantasyOnline-时空轨迹-】版本更新！', (212, 58, 496, 33)),
+            hit('3/3', (992, 60, 57, 36)),
+            hit('上一步', (209, 626, 100, 39)),
+            hit('关闭', (730, 626, 90, 39)),
+            hit('星石商店', (920, 626, 160, 39)),
+        ]
+        close_decision = self.decide(*page3, modal=False)
+        self.assertEqual(close_decision[:2], ('click', '关闭启动页面'))
+        self.assertEqual(close_decision[2].text, '关闭')
+
     def test_click_rechecks_account_even_between_periodic_checks(self):
         flow = WakeupFlow.__new__(WakeupFlow)
         flow.game = SimpleNamespace(user=0, package='com.bilibili.star.bili',
