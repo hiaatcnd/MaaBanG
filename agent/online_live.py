@@ -935,7 +935,7 @@ class OnlineLiveFlow(ChartLiveFlow):
                 state['confirmed']=True
                 self.count_result(row)
                 self.room_active=False
-            if self.settings.mode=='coop' and not state['group_saved'] and self.reco('OL_CoopGroupResult'):
+            if self.settings.mode in ('coop','versus') and not state['group_saved'] and self.reco('OL_CoopGroupResult'):
                 state['group_seen']=True
                 self.save_frame(f'group_result_attempt{self.report["attempts"]}.png')
                 state['group_saved']=True

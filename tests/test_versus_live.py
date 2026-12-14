@@ -89,6 +89,77 @@ class VersusTests(unittest.TestCase):
                     with self.assertRaisesRegex(FlowError,'火数预览不符'):
                         flow.verify_chart_start(1,ChartSelection('361','expert'),0)
 
+    def test_group_result_advances_without_counting_song_yet(self):
+        with tempfile.TemporaryDirectory() as folder:
+            flow=self.flow(folder,fire=0)
+            flow.report['attempts']=1
+            flow.snap=Mock();flow.result_modals=Mock(return_value=False)
+            flow.dismiss_talk=Mock(return_value=False);flow.save_frame=Mock()
+            flow.reco=Mock(side_effect=lambda node:node=='OL_CoopGroupResult')
+            button=SimpleNamespace(text='下一步',box=[950,610,200,70])
+            flow.hit_text=Mock(side_effect=lambda roi,pattern:button if '^下一步$' in pattern else None)
+            flow.tap_hit=Mock(side_effect=RuntimeError('advanced group page'))
+            with self.assertRaisesRegex(RuntimeError,'advanced group page'):
+                flow.settle_online({})
+            flow.tap_hit.assert_called_once_with(button)
+            flow.save_frame.assert_called_once_with('group_result_attempt1.png')
+            self.assertEqual(flow.report['completed_rounds'],0)
+
+    def test_group_result_enables_adb_back_and_falls_back_to_next_with_bounded_retries(self):
+        import numpy as np
+        with tempfile.TemporaryDirectory() as folder:
+            frame_group=np.full((720,1280,3),80,dtype=np.uint8)
+            frame_judgment=np.full((720,1280,3),140,dtype=np.uint8)
+            frame_room=np.full((720,1280,3),200,dtype=np.uint8)
+            done_job=SimpleNamespace(succeeded=True)
+            key_wait=Mock(return_value=done_job)
+            click_wait=Mock(return_value=done_job)
+            controller=SimpleNamespace(
+                info={'type':'adb'},
+                post_click=Mock(return_value=SimpleNamespace(wait=click_wait)),
+                post_click_key=Mock(return_value=SimpleNamespace(wait=key_wait)),
+            )
+            flow=OnlineLiveFlow(
+                SimpleNamespace(tasker=SimpleNamespace(controller=controller,stopping=False)),
+                ChartOptions.parse({'mode':'versus','fire':0}),folder)
+            flow.report['attempts']=1
+            flow.result_modals=Mock(return_value=False)
+            flow.dismiss_talk=Mock(return_value=False)
+            flow.save_frame=Mock()
+            flow.pause=Mock()
+            flow.text=Mock(return_value='PERFECT 536')
+            stage={'name':'group'}
+            def snap():
+                flow.image={'group':frame_group,'judgment':frame_judgment,'room':frame_room}[stage['name']]
+                return flow.image
+            flow.snap=Mock(side_effect=snap)
+            flow.reco=Mock(side_effect=lambda node:(
+                (stage['name']=='group' and node=='OL_CoopGroupResult') or
+                (stage['name']=='room' and node==flow.home_node)))
+            next_btn=SimpleNamespace(text='下一步',box=[950,610,200,70])
+            def hit_text(roi,pattern):
+                if stage['name']=='judgment' and 'GREAT|GOOD|BAD|MISS' in pattern:
+                    return SimpleNamespace(text='GREAT',box=[690,300,80,30])
+                if stage['name'] in ('group','judgment') and '^下一步$' in pattern:
+                    return next_btn
+                return None
+            flow.hit_text=Mock(side_effect=hit_text)
+            def on_tap_hit(btn):
+                if stage['name']=='group':
+                    stage['name']='judgment'
+                elif stage['name']=='judgment':
+                    stage['name']='room'
+            flow.tap_hit=Mock(side_effect=on_tap_hit)
+            row={}
+            flow.settle_online(row)
+            # BACK ran on group result (not stuck accelerating forever), stagnated,
+            # then fell back to tapping 下一步 and confirmed personal judgment once.
+            self.assertGreaterEqual(controller.post_click_key.call_count,2)
+            self.assertEqual(flow.tap_hit.call_count,2)
+            self.assertEqual(flow.report['completed_rounds'],1)
+            self.assertTrue(row['counted'])
+            self.assertEqual(row['status'],'result_confirmed')
+
     def test_captured_room_and_final_page_use_production_recognition(self):
         if not (ROOT/'assets/resource/model/ocr/rec.onnx').is_file():
             self.skipTest('Local OCR models required')
@@ -100,6 +171,7 @@ class VersusTests(unittest.TestCase):
         from maa.tasker import Tasker
         frames={name:np.asarray(Image.open(ROOT/f'tests/fixtures/versus/{name}.png').convert('RGB'))[:,:,::-1].copy()
                 for name in ('room_event','room_free','song','ready','ready_effects_off','daily_reward_choice','judgment')}
+        frames['group_result']=np.asarray(Image.open(ROOT/'tests/fixtures/coop/group_result.png').convert('RGB'))[:,:,::-1].copy()
         current=[frames['room_event']]
         class Controller(CustomController):
             def connect(self): return True
@@ -151,17 +223,24 @@ class VersusTests(unittest.TestCase):
                         with case.assertRaisesRegex(FlowError,'选择每日演出报酬'):
                             flow.result_modals()
                         flow.tap_hit.assert_not_called()
-                        current[0]=frames['judgment']
+                        current[0]=frames['group_result']
                         flow.report['attempts']=1
-                        flow.tap_hit=Mock(side_effect=lambda hit:current.__setitem__(0,frames['room_event']))
+                        flow.save_frame.reset_mock()
+                        def advance(hit):
+                            if current[0] is frames['group_result']:
+                                current[0]=frames['judgment']
+                            else:
+                                current[0]=frames['room_event']
+                        flow.tap_hit=Mock(side_effect=advance)
                         row={}
                         flow.settle_online(row)
                         case.assertEqual(flow.report['completed_rounds'],1)
                         case.assertTrue(row['counted'])
-                        flow.tap_hit.assert_called_once()
+                        case.assertEqual(flow.tap_hit.call_count,2)
+                        flow.save_frame.assert_any_call('group_result_attempt1.png')
                         flow.settle_online(row)
                         case.assertEqual(flow.report['completed_rounds'],1)
-                        flow.tap_hit.assert_called_once()
+                        case.assertEqual(flow.tap_hit.call_count,2)
                         return True
                     except Exception as error:
                         observed['error']=repr(error)
