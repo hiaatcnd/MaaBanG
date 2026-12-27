@@ -115,8 +115,8 @@ class CoopTests(unittest.TestCase):
             flow.snap=Mock();flow.pause=Mock();flow.save_frame=Mock()
             flow.reco=Mock(side_effect=lambda name:name=='OL_CoopSongPage')
             flow.hit_text=Mock(return_value=None);flow.tap_hit=Mock()
-            with patch('online_live.time.monotonic',side_effect=[0,4,8]):
-                with self.assertRaisesRegex(RuntimeError,'8秒未加载'):
+            with patch('online_live.time.monotonic',side_effect=[0,8,15]):
+                with self.assertRaisesRegex(RuntimeError,'15秒未加载'):
                     flow.await_final()
             self.assertEqual(flow.snap.call_count,3)
             flow.tap_hit.assert_not_called()
