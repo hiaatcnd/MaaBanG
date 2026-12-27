@@ -71,6 +71,66 @@ class OnlineLoadingTests(unittest.TestCase):
                 flow.await_final()
             self.assertEqual(flow.snap.call_count,5)
 
+    def test_song_page_loading_waits_past_unconfirmed_timeout_then_submits(self):
+        for mode in ('coop','versus'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as folder:
+                flow=self.flow(folder,mode)
+                flow.current_attempt={};flow.room_clock=RoomClock(0)
+                now=[-4.]
+                flow.snap=Mock(side_effect=lambda:now.__setitem__(0,now[0]+4))
+                flow.pause=Mock();flow.save_frame=Mock();flow.prewarm_online_worker=Mock()
+                flow.is_final_page=Mock(side_effect=lambda:now[0]>=16)
+                flow.reco=Mock(side_effect=lambda node:node=='OL_CoopSongPage' and now[0]<16)
+                flow.ready_loading=Mock(side_effect=lambda:now[0]<12)
+                button=object()
+                flow.hit_text=Mock(side_effect=lambda roi,pattern:(
+                    button if pattern=='^不指定歌曲$' and now[0]==12 else None))
+                flow.tap_hit=Mock()
+                with patch('online_live.time.monotonic',side_effect=lambda:now[0]):
+                    flow.await_final()
+                self.assertTrue(flow.coop_song_submitted)
+                flow.tap_hit.assert_called_once_with(button)
+                self.assertEqual(flow.snap.call_count,5)
+
+    def test_song_page_loading_exits_after_song_loading_timeout(self):
+        for mode in ('coop','versus'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as folder:
+                flow=self.flow(folder,mode)
+                flow.current_attempt={};flow.room_clock=RoomClock(0)
+                stamps=iter([0.,8.,12.,15.])
+                current=[0.]
+                flow.snap=Mock(side_effect=lambda:current.__setitem__(0,next(stamps)))
+                flow.pause=Mock();flow.save_frame=Mock()
+                flow.is_final_page=Mock(return_value=False)
+                flow.reco=Mock(side_effect=lambda node:node=='OL_CoopSongPage')
+                flow.ready_loading=Mock(return_value=True)
+                flow.hit_text=Mock(return_value=None);flow.tap_hit=Mock()
+                with patch('online_live.time.monotonic',side_effect=lambda:current[0]):
+                    with self.assertRaisesRegex(RoomInterrupted,'15秒未加载'):
+                        flow.await_final()
+                self.assertEqual(flow.snap.call_count,4)
+                flow.tap_hit.assert_not_called()
+                self.assertFalse(flow.coop_song_submitted)
+
+    def test_submitted_song_page_loading_keeps_unconfirmed_timeout(self):
+        for mode in ('coop','versus'):
+            with self.subTest(mode=mode),tempfile.TemporaryDirectory() as folder:
+                flow=self.flow(folder,mode)
+                flow.current_attempt={};flow.room_clock=RoomClock(0)
+                flow.coop_song_submitted=True
+                now=[-4.]
+                flow.snap=Mock(side_effect=lambda:now.__setitem__(0,now[0]+4))
+                flow.pause=Mock();flow.save_frame=Mock()
+                flow.is_final_page=Mock(return_value=False)
+                flow.reco=Mock(side_effect=lambda node:node=='OL_CoopSongPage')
+                flow.ready_loading=Mock(return_value=True)
+                flow.hit_text=Mock(return_value=None);flow.tap_hit=Mock()
+                with patch('online_live.time.monotonic',side_effect=lambda:now[0]):
+                    with self.assertRaisesRegex(RoomInterrupted,'加载遮挡页面超过8秒'):
+                        flow.await_final()
+                self.assertEqual(flow.snap.call_count,3)
+                flow.tap_hit.assert_not_called()
+
     def test_unknown_or_loading_room_uses_focus_exit_and_confirms_home(self):
         for node in ('OL_CoopSongPage','OL_RandomSong','loading',None):
             with self.subTest(node=node),tempfile.TemporaryDirectory() as folder:

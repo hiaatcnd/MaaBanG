@@ -28,6 +28,7 @@ from settlement import SettlementNavigator, SettlementPolicy
 
 
 UNCONFIRMED_PAGE_TIMEOUT = 8.
+SONG_LOADING_TIMEOUT = 15.
 MATCHING_CANCEL_WAIT = 3.
 RECOVERY_CLICK_WAIT = 3.
 RECOVERY_CLICK_LIMIT = 3
@@ -529,15 +530,19 @@ class OnlineLiveFlow(ChartLiveFlow):
                         await_final_loops=loops)
                 self.state('确认最终歌曲和难度')
                 return
+            song_page = (self.chooses_song and not seen_random_song
+                         and bool(self._match_header('OL_CoopSongPage')))
             if self.settings.mode in ('coop','versus'):
                 # "选择中" behind the overlay also matches OL_Matching. It
                 # must not reset the deadline for an unconfirmed loading page.
-                if self.ready_loading():
+                # While waiting for a recognized song-selection page to finish
+                # loading before submission, song_loading_since owns the wait.
+                if not (song_page and not self.coop_song_submitted) and self.ready_loading():
                     now=time.monotonic()
                     if loading_since is None:
                         loading_since=now
                     if now-loading_since>=UNCONFIRMED_PAGE_TIMEOUT:
-                        raise RoomInterrupted('加载遮挡页面超过8秒，无法确认开演信息，退出房间')
+                        raise RoomInterrupted(f'加载遮挡页面超过{int(UNCONFIRMED_PAGE_TIMEOUT)}秒，无法确认开演信息，退出房间')
                 else:
                     loading_since=None
             matching_phase = not self.coop_song_submitted and not seen_random_song
@@ -548,7 +553,7 @@ class OnlineLiveFlow(ChartLiveFlow):
                     unknown_since=None
                     waiting_frame_saved=False
                     continue
-            if self.chooses_song and not seen_random_song and self._match_header('OL_CoopSongPage'):
+            if song_page:
                 if self.submit_coop_song():
                     song_loading_since=None
                     self.prewarm_online_worker()
@@ -558,8 +563,8 @@ class OnlineLiveFlow(ChartLiveFlow):
                         song_loading_since=now
                         self.state('等待选曲页面加载')
                         self.save_frame('coop_song_loading.png')
-                    if now-song_loading_since>=UNCONFIRMED_PAGE_TIMEOUT:
-                        raise RoomInterrupted('联网选曲页面8秒未加载出操作按钮，退出房间')
+                    if now-song_loading_since>=SONG_LOADING_TIMEOUT:
+                        raise RoomInterrupted(f'联网选曲页面{int(SONG_LOADING_TIMEOUT)}秒未加载出操作按钮，退出房间')
                 unknown_since=None
                 waiting_frame_saved=False
                 self.pause(.25)
@@ -591,7 +596,7 @@ class OnlineLiveFlow(ChartLiveFlow):
                         self.save_frame('coop_waiting.png')
                         waiting_frame_saved=True
                     if now-unknown_since>=UNCONFIRMED_PAGE_TIMEOUT:
-                        raise RoomInterrupted('联网房间页面8秒无法识别，退出房间')
+                        raise RoomInterrupted(f'联网房间页面{int(UNCONFIRMED_PAGE_TIMEOUT)}秒无法识别，退出房间')
                 elif now-unknown_since>30:
                     raise FlowError('联网房间出现未知页面超过30秒')
             self.pause(.25)
