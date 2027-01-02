@@ -111,6 +111,32 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(close_decision[:2], ('click', '关闭启动页面'))
         self.assertEqual(close_decision[2].text, '关闭')
 
+    def test_new_year_omikuji_starts_draw_without_matching_paid_prompts(self):
+        omikuji = [
+            hit('辞旧迎新', (458, 23, 411, 57)),
+            hit('新春运势抽签活动', (317, 64, 631, 96)),
+            hit('2027', (582, 148, 110, 33)),
+            hit('1天能抽1次！附带赠品的抽签活动举办中！', (433, 509, 413, 23)),
+            hit('开始抽签', (576, 582, 128, 37)),
+            hit('活动时间：2027年1月3日（周日）截止', (442, 656, 402, 29)),
+        ]
+        decision = self.decide(*omikuji, modal=False)
+        self.assertEqual(decision[:2], ('click', '活动抽签'))
+        self.assertEqual(decision[2].text, '开始抽签')
+        # Modal dialogs, unrelated screens without omikuji context, and paid prompts must not match.
+        self.assertEqual(self.decide(*omikuji, modal=True)[0], 'unknown')
+        self.assertEqual(self.decide(hit('开始抽签', (576, 582, 128, 37)), modal=False)[0], 'unknown')
+        for blocked_word in ('消耗星石', '付费', '购买', '支付', '充值'):
+            self.assertEqual(self.decide(*omikuji, hit(blocked_word, (400, 300, 180, 30)), modal=False)[0], 'unknown')
+        # Follow-up fortune result and detail pages continue via 活动下一步.
+        for follow_up in (
+            [hit('新年运势签', (490, 110, 260, 40)), hit('关心吉', (570, 300, 110, 120)),
+             hit('下一步', (920, 620, 120, 40))],
+            [hit('【整体运势】', (240, 260, 180, 30)), hit('【开运秘诀】', (840, 260, 180, 30)),
+             hit('下一步', (920, 620, 120, 40))],
+        ):
+            self.assertEqual(self.decide(*follow_up, modal=False)[:2], ('click', '活动下一步'))
+
     def test_click_rechecks_account_even_between_periodic_checks(self):
         flow = WakeupFlow.__new__(WakeupFlow)
         flow.game = SimpleNamespace(user=0, package='com.bilibili.star.bili',

@@ -47,7 +47,7 @@ class LowResolutionTests(unittest.TestCase):
         self.assertEqual(f.tap.call_count,3)
 
     def test_gift_slide_is_observed_before_submission(self):
-        f=self.flow();f.home=Mock();f.click=Mock();f.wait=Mock();f.tap_hit=Mock()
+        f=self.flow();f.home=Mock();f.open_page=Mock();f.click=Mock();f.wait=Mock();f.tap_hit=Mock()
         empty={'value':False}
         f.reco=lambda _:empty['value']
         f.hit_text=Mock(side_effect=[None,None,SimpleNamespace(box=[1020,120,100,30])])

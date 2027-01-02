@@ -28,12 +28,12 @@ class EventFreeTests(unittest.TestCase):
                             FREE if roi==[370,260,540,160] else '每日最多3次免费！演出招募')
                 route=Mock()
                 route.attach_mock(f.home,'home')
-                route.attach_mock(f.click,'click')
+                route.attach_mock(f.open_page,'open_page')
                 route.attach_mock(f.finish_draw,'finish_draw')
                 with patch('daily_tasks.time.sleep'):
                     f.recruit()
                 self.assertEqual(route.mock_calls,
-                                 [call.home(),call.click('DY_RecruitEntry'),
+                                 [call.home(),call.open_page('DY_RecruitEntry','DY_RecruitDetails',label='免费招募'),
                                   call.finish_draw('DY_RecruitDetails')]+
                                  [call.finish_draw()]*remaining+[call.home()])
                 self.assertEqual(f.report['draws'],1+remaining)
@@ -117,7 +117,7 @@ class EventFreeTests(unittest.TestCase):
                 state['drawn']=True
             snap()
         snap()
-        f.home=Mock(); f.click=Mock(); f.swipe=Mock(); f.wait=Mock(side_effect=snap)
+        f.home=Mock(); f.open_page=Mock(); f.click=Mock(); f.swipe=Mock(); f.wait=Mock(side_effect=snap)
         f.tap=Mock(side_effect=tap); f.tap_hit=Mock()
         f.snap=Mock(side_effect=snap)
         f.reco=Mock(side_effect=lambda node:node!='DY_FreeConfirm' and pools[state['index']]=='daily')

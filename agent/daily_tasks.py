@@ -8,10 +8,27 @@ import numpy as np
 from maa.custom_action import CustomAction
 
 from costume_unlock import CostumeFlow, FlowError, normalized
-from notifications import NotificationMixin
+from notifications import NotificationMixin, dialog_box
 from daily_policy import (EXCHANGE_CATEGORIES, integer, mission_page, mission_tab_index,
                           remaining_draws, verify_exchange, verify_free_confirmation,
                           selected_exchange_categories, verify_event_free_confirmation)
+
+
+def left_mission_toast(image):
+    """Detect left-edge mission/album achievement banners covering the mission tabs."""
+    if not isinstance(image, np.ndarray) or image.shape[:2] != (720, 1280):
+        return False
+    strip = image[100:158, 0:180].astype(np.int16)
+    b, g, r = strip[:, :, 0], strip[:, :, 1], strip[:, :, 2]
+    pink = (r > 200) & (g < 100) & (b > 70) & (r - g > 120)
+    wide_rows = np.sum((pink.mean(axis=1) > 0.55) & (pink[:, :15].mean(axis=1) > 0.8))
+    return int(wide_rows) >= 14
+
+
+def _boxes_close(first, second, tolerance=4):
+    return (first is not None and second is not None
+            and len(first) == 4 and len(second) == 4
+            and all(abs(int(a) - int(b)) <= tolerance for a, b in zip(first, second)))
 
 
 class MissionTabUnconfirmed(FlowError):
@@ -49,31 +66,224 @@ class DailyFlow(NotificationMixin, CostumeFlow):
             time.sleep(0.15)
         raise FlowError(f'无法读取稳定的数量：{text!r}')
 
+    def _is_clear_home(self):
+        return (dialog_box(getattr(self, 'image', None)) is None
+                and not self.reco("DY_MenuHeader")
+                and bool(self.reco("CU_HomeBand")))
+
+    def _dismiss_home_modals(self):
+        if self.dismiss_notifications():
+            return True
+        if self.reco("DY_ObtainedHeader") or self.reco("DY_ClaimedHeader"):
+            self.tap(640, 601)
+            return True
+        if self.reco("DY_ExchangeSuccess"):
+            self.tap(640, 526)
+            return True
+        if self.reco("DY_ExchangeQuantity") or self.reco("DY_ExchangeVerify"):
+            self.tap(509, 582)
+            return True
+        if self.reco("DY_FreeConfirm"):
+            self.tap(509, 476)
+            return True
+        return False
+
+    def open_page(self, entry_node, target_node, *, label, timeout=16.0,
+                  attempt_wait=4.0, max_attempts=3):
+        """Click a navigation entry and verify target_node, with fresh re-recognition retries."""
+        deadline = time.monotonic() + timeout
+        attempts = 0
+        last_click_at = None
+        entry_disappeared = False
+        stable_box = None
+        while time.monotonic() < deadline:
+            self.check_stop()
+            self.snap()
+            if self.dismiss_notifications():
+                stable_box = None
+                continue
+            if self.reco(target_node):
+                return
+            self.require_clear_notification_overlay()
+            hit = self.reco(entry_node)
+            if not hit:
+                if attempts > 0:
+                    entry_disappeared = True
+                stable_box = None
+                time.sleep(0.25)
+                continue
+            if attempts == 0:
+                self.tap_hit(hit)
+                attempts = 1
+                last_click_at = time.monotonic()
+                entry_disappeared = False
+                stable_box = None
+                continue
+            elapsed = time.monotonic() - last_click_at
+            if elapsed < attempt_wait:
+                time.sleep(0.25)
+                continue
+            if entry_disappeared:
+                # Entry disappeared once (transition started) then reappeared.
+                # Require two fresh stable frames before retrying.
+                entry_disappeared = False
+                stable_box = tuple(hit.box)
+                time.sleep(0.25)
+                continue
+            if attempts >= max_attempts:
+                break
+            box = tuple(hit.box)
+            if _boxes_close(box, stable_box):
+                attempts += 1
+                log(f'[{label}] 点击 {entry_node} 后仍未进入 {target_node}，重新识别后第 '
+                    f'{attempts - 1}/{max_attempts - 1} 次补点', level='warn')
+                self.report.setdefault('navigation_retries', []).append({
+                    'label': label, 'entry': entry_node, 'target': target_node,
+                    'retry': attempts - 1, 'box': list(box),
+                })
+                self.tap_hit(hit)
+                last_click_at = time.monotonic()
+                entry_disappeared = False
+                stable_box = None
+                continue
+            stable_box = box
+            time.sleep(0.25)
+        raise FlowError(f'页面识别超时：{entry_node if attempts == 0 else target_node}')
+
     def home(self):
         for _ in range(6):
             self.snap()
-            if self.dismiss_notifications():
+            if self._dismiss_home_modals():
                 continue
-            if self.reco("DY_ObtainedHeader") or self.reco("DY_ClaimedHeader"):
-                self.tap(640,601)
-            elif self.reco("DY_ExchangeSuccess"):
-                self.tap(640,526)
-            elif self.reco("DY_ExchangeQuantity") or self.reco("DY_ExchangeVerify"):
-                self.tap(509,582)
-            elif self.reco("DY_FreeConfirm"):
-                self.tap(509,476)
-            elif self.reco("DY_MenuHeader"):
+            if self.reco("DY_MenuHeader"):
                 break
-            else:
-                self.require_clear_notification_overlay()
-                break
-        if self.reco("CU_HomeBand"):
+            self.require_clear_notification_overlay()
+            break
+        if self._is_clear_home():
             return
+        # Phase 1: open the top-right menu if not already open, while also
+        # recognizing an unobstructed home if a home-entry animation finishes.
         if not self.reco("DY_MenuHeader"):
-            self.click("DY_MenuButton")
-        self.wait("DY_MenuHeader")
-        self.click("DY_MenuHome")
-        self.wait("CU_HomeBand", 25)
+            menu_deadline = time.monotonic() + 16.0
+            menu_attempts = 0
+            last_click_at = None
+            stable_box = None
+            reuse_frame = True
+            while time.monotonic() < menu_deadline:
+                self.check_stop()
+                if reuse_frame:
+                    reuse_frame = False
+                else:
+                    self.snap()
+                    if self._dismiss_home_modals():
+                        stable_box = None
+                        continue
+                if self._is_clear_home():
+                    return
+                if self.reco("DY_MenuHeader"):
+                    break
+                self.require_clear_notification_overlay()
+                hit = self.reco("DY_MenuButton")
+                if not hit:
+                    stable_box = None
+                    time.sleep(0.25)
+                    continue
+                if menu_attempts == 0:
+                    self.tap_hit(hit)
+                    menu_attempts = 1
+                    last_click_at = time.monotonic()
+                    stable_box = None
+                    continue
+                if time.monotonic() - last_click_at < 4.0:
+                    time.sleep(0.25)
+                    continue
+                if menu_attempts >= 3:
+                    raise FlowError("页面识别超时：DY_MenuHeader")
+                box = tuple(hit.box)
+                if _boxes_close(box, stable_box):
+                    menu_attempts += 1
+                    log(f'[返回主页] 点击菜单按钮后未打开菜单，重新识别后第 {menu_attempts - 1}/2 次补点',
+                        level='warn')
+                    self.report.setdefault('home_retries', []).append({
+                        'stage': 'open_menu', 'retry': menu_attempts - 1, 'box': list(box),
+                    })
+                    self.tap_hit(hit)
+                    last_click_at = time.monotonic()
+                    stable_box = None
+                    continue
+                stable_box = box
+                time.sleep(0.25)
+            else:
+                raise FlowError("页面识别超时：DY_MenuHeader")
+        # Phase 2: click "主页" in the menu and wait for home, retrying only if
+        # the menu dialog remains open with a stable DY_MenuHome button.
+        home_deadline = time.monotonic() + 25.0
+        home_attempts = 0
+        last_click_at = None
+        menu_closed = False
+        stable_box = None
+        reuse_frame = True
+        while time.monotonic() < home_deadline:
+            self.check_stop()
+            if reuse_frame:
+                reuse_frame = False
+            else:
+                self.snap()
+                if self._dismiss_home_modals():
+                    stable_box = None
+                    continue
+            if self._is_clear_home():
+                return
+            if self.reco("DY_MenuHeader"):
+                hit = self.reco("DY_MenuHome")
+                if not hit:
+                    stable_box = None
+                    time.sleep(0.25)
+                    continue
+                if home_attempts == 0:
+                    self.tap_hit(hit)
+                    home_attempts = 1
+                    last_click_at = time.monotonic()
+                    menu_closed = False
+                    stable_box = None
+                    continue
+                if menu_closed:
+                    # Menu disappeared once (transition may be in flight); wait
+                    # for cooldown before re-evaluating stability.
+                    if time.monotonic() - last_click_at < 4.0:
+                        time.sleep(0.25)
+                        continue
+                    menu_closed = False
+                    stable_box = tuple(hit.box)
+                    time.sleep(0.25)
+                    continue
+                if time.monotonic() - last_click_at < 4.0:
+                    time.sleep(0.25)
+                    continue
+                if home_attempts >= 3:
+                    raise FlowError("页面识别超时：CU_HomeBand")
+                box = tuple(hit.box)
+                if _boxes_close(box, stable_box):
+                    home_attempts += 1
+                    log(f'[返回主页] 点击菜单“主页”后仍停留在菜单，重新识别后第 {home_attempts - 1}/2 次补点',
+                        level='warn')
+                    self.report.setdefault('home_retries', []).append({
+                        'stage': 'menu_home', 'retry': home_attempts - 1, 'box': list(box),
+                    })
+                    self.tap_hit(hit)
+                    last_click_at = time.monotonic()
+                    menu_closed = False
+                    stable_box = None
+                    continue
+                stable_box = box
+                time.sleep(0.25)
+                continue
+            if home_attempts > 0:
+                menu_closed = True
+            stable_box = None
+            self.require_clear_notification_overlay()
+            time.sleep(0.25)
+        raise FlowError("页面识别超时：CU_HomeBand")
 
     def finish_claim(self, list_header, timeout=30):
         """Observe the claim result, drain notices, then verify the list is clear."""
@@ -102,7 +312,7 @@ class DailyFlow(NotificationMixin, CostumeFlow):
     def gifts(self):
         log('[主页礼物] 正在打开礼物箱')
         self.home()
-        self.click("DY_GiftEntry")
+        self.open_page("DY_GiftEntry", "DY_GiftHeader", label="主页礼物")
         for _ in range(100):
             self.wait("DY_GiftHeader")
             if self.reco("DY_GiftEmpty"):
@@ -125,9 +335,31 @@ class DailyFlow(NotificationMixin, CostumeFlow):
             log(f'[主页礼物] 已确认领取第 {len(self.report["claims"])} 批礼物')
         raise FlowError("礼物领取未收敛，请检查容量限制")
 
+    def wait_mission_tabs_clear(self, timeout=15.0):
+        """Wait for transient left-edge achievement banners covering mission tabs."""
+        if not left_mission_toast(getattr(self, 'image', None)):
+            return
+        log('[任务奖励] 左侧出现任务达成提示横幅，等待其消失')
+        self.report['mission_toast_waits'] = self.report.get('mission_toast_waits', 0) + 1
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.check_stop()
+            time.sleep(0.3)
+            self.snap()
+            if self.dismiss_notifications():
+                continue
+            self.require_clear_notification_overlay()
+            if not left_mission_toast(getattr(self, 'image', None)):
+                time.sleep(0.25)
+                self.snap()
+                if not left_mission_toast(getattr(self, 'image', None)):
+                    return
+        raise FlowError('左侧任务达成提示横幅等待超时，保留现场')
+
     def mission_tabs(self):
         """Read complete visible tabs in screen order, without a name whitelist."""
         self.require_clear_notification_overlay()
+        self.wait_mission_tabs_clear()
         # The blank left edge of each card separates even two-line labels.
         white = (self.image[90:710,60:72].min(axis=2) > 235).mean(axis=1) > .8
         edges = np.flatnonzero(np.diff(np.r_[False,white,False]))
@@ -148,9 +380,11 @@ class DailyFlow(NotificationMixin, CostumeFlow):
         return tabs
 
     def scroll_mission_tabs(self, direction):
+        self.wait_mission_tabs_clear()
         before = self.image[100:710,35:235].astype(float)
         self.swipe(150,*direction)
         self.wait("DY_MissionHeader")
+        self.wait_mission_tabs_clear()
         return np.mean(np.abs(self.image[100:710,35:235].astype(float)-before)) >= 1
 
     def claim_mission_category(self, category):
@@ -252,6 +486,7 @@ class DailyFlow(NotificationMixin, CostumeFlow):
         for attempt in range(3):
             self.wait("DY_MissionHeader")
             self.require_clear_notification_overlay()
+            self.wait_mission_tabs_clear()
             selected = normalized(''.join(hit.text for hit in sorted(
                 self.ocr([80,178,160,72]), key=lambda hit:(hit.box[1],hit.box[0]))))
             index = mission_tab_index(selected, names)
@@ -271,6 +506,7 @@ class DailyFlow(NotificationMixin, CostumeFlow):
         for attempt in range(3):
             self.check_stop()
             self.require_clear_notification_overlay()
+            self.wait_mission_tabs_clear()
             self.tap(*point)
             try:
                 return self.confirm_mission_tab(name, tabs)
@@ -285,6 +521,7 @@ class DailyFlow(NotificationMixin, CostumeFlow):
                 for observation in range(4):
                     self.wait('DY_MissionHeader', timeout=2)
                     self.require_clear_notification_overlay()
+                    self.wait_mission_tabs_clear()
                     selected = normalized(''.join(hit.text for hit in sorted(
                         self.ocr([80,178,160,72]), key=lambda hit:(hit.box[1],hit.box[0]))))
                     index = mission_tab_index(selected, names)
@@ -315,7 +552,7 @@ class DailyFlow(NotificationMixin, CostumeFlow):
     def missions(self):
         log('[任务奖励] 正在打开任务列表，从第一页检查各分类')
         self.home()
-        self.click("DY_MissionEntry")
+        self.open_page("DY_MissionEntry", "DY_MissionHeader", label="任务奖励")
         self.wait("DY_MissionHeader")
         for _ in range(12):
             if not self.scroll_mission_tabs((310,570)):
@@ -344,11 +581,9 @@ class DailyFlow(NotificationMixin, CostumeFlow):
     def open_exchange(self):
         log('[贴纸交换] 正在打开米歇尔交换所')
         self.home()
-        self.click("DY_MenuButton")
-        self.click("DY_MenuExchange")
-        self.wait("DY_ExchangeHeader")
-        self.click("DY_MichelleEntry")
-        self.wait("DY_MichelleHeader")
+        self.open_page("DY_MenuButton", "DY_MenuHeader", label="贴纸交换")
+        self.open_page("DY_MenuExchange", "DY_ExchangeHeader", label="贴纸交换")
+        self.open_page("DY_MichelleEntry", "DY_MichelleHeader", label="贴纸交换")
 
     def select_exchange_category(self, category):
         log(f"[贴纸交换] 检查：{category}")
@@ -550,7 +785,7 @@ class DailyFlow(NotificationMixin, CostumeFlow):
     def recruit_events(self):
         log('[免费招募] 正在检查活动免费招募')
         self.home()
-        self.click("DY_RecruitEntry")
+        self.open_page("DY_RecruitEntry", "DY_RecruitDetails", label="免费招募")
         self.wait_recruit_page()
         self.rewind_recruit_tabs()
         visited = []

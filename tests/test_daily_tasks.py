@@ -353,6 +353,7 @@ class DailyFlowTests(unittest.TestCase):
         f=DailyFlow(SimpleNamespace(tasker=SimpleNamespace(controller=None,stopping=False),
                                    get_node_data=lambda node: {'attach': {'enabled': True}}))
         f.home=Mock()
+        f.open_page=Mock()
         f.tap=Mock()
         f.wait=Mock()
         f.select_free_recruit=Mock()

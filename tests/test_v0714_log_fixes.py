@@ -98,14 +98,23 @@ class DailyMissionAndHomeFixTests(unittest.TestCase):
     def test_home_handles_already_open_menu_overlay_instead_of_failing(self):
         flow = DailyFlow(_dummy_context())
         flow.image = _modal_frame()
-        flow.snap = Mock()
+        state = {'home': False}
+        flow.snap = Mock(side_effect=lambda: setattr(
+            flow, 'image', np.full((720, 1280, 3), 250, dtype=np.uint8) if state['home'] else _modal_frame()))
         flow.dismiss_notifications = Mock(return_value=False)
-        flow.reco = Mock(side_effect=lambda name: True if name == 'DY_MenuHeader' else None)
-        flow.click = Mock()
-        flow.wait = Mock()
+        menu_home = SimpleNamespace(box=[169, 187, 157, 47])
+        def reco(name):
+            if state['home']:
+                return SimpleNamespace(box=[779, 608, 140, 95]) if name == 'CU_HomeBand' else None
+            if name == 'DY_MenuHeader':
+                return SimpleNamespace(box=[156, 111, 80, 38])
+            if name == 'DY_MenuHome':
+                return menu_home
+            return None
+        flow.reco = Mock(side_effect=reco)
+        flow.tap_hit = Mock(side_effect=lambda hit: state.update(home=True))
         flow.home()
-        flow.click.assert_called_once_with('DY_MenuHome')
-        flow.wait.assert_any_call('CU_HomeBand', 25)
+        flow.tap_hit.assert_called_once_with(menu_home)
 
     def test_home_still_blocks_unknown_non_menu_dialog(self):
         flow = DailyFlow(_dummy_context())
